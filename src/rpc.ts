@@ -36,7 +36,28 @@ const statusSchema = {
     stoppedSessions: { type: "number" },
     lastCheckMs: { type: ["number", "null"] },
     lastError: { type: ["string", "null"] },
+    /** Last successful owner heartbeat; the GUI uses it to detect a stopped watchdog. */
+    heartbeatAt: { type: ["number", "null"] },
+    /** How old a heartbeat may get before the capsule warns that monitoring stopped. */
+    heartbeatStaleAfterMs: { type: "number" },
     pausedMarker: { type: "string" },
+    /** Why the watchdog paused: "threshold" | "quota-error" | null. */
+    pauseCause: { type: ["string", "null"], enum: ["threshold", "quota-error", null] },
+    /** Last rate/concurrency limit; null when no recent rate limit applies. */
+    rateLimit: {
+      type: ["object", "null"],
+      properties: {
+        at: { type: "number" },
+        sessionID: { type: ["string", "null"] },
+        message: { type: ["string", "null"] },
+        parallelLimit: { type: "number" },
+        cooldownUntil: { type: "number" },
+      },
+      required: ["at", "sessionID", "message", "parallelLimit", "cooldownUntil"],
+      additionalProperties: false,
+    },
+    /** Actionable execution guidance, e.g. when rate-limited but quota remains. */
+    executionHint: { type: ["string", "null"] },
   },
   required: [
     "mode",
@@ -49,7 +70,12 @@ const statusSchema = {
     "stoppedSessions",
     "lastCheckMs",
     "lastError",
+    "heartbeatAt",
+    "heartbeatStaleAfterMs",
     "pausedMarker",
+    "pauseCause",
+    "rateLimit",
+    "executionHint",
   ],
   additionalProperties: false,
 } as const
@@ -240,8 +266,24 @@ export type WatchdogStatus = {
   stoppedSessions: number
   lastCheckMs: number | null
   lastError: string | null
+  /** Last successful owner heartbeat, used by the composer pill to warn when monitoring stops. */
+  heartbeatAt: number | null
+  /** Age after which the heartbeat is considered stopped (matches the plugin lease). */
+  heartbeatStaleAfterMs: number
   /** Marker shown in the composer pill while the watchdog has paused the work. */
   pausedMarker: string
+  /** Why the watchdog paused: "threshold" | "quota-error" | null. */
+  pauseCause: "threshold" | "quota-error" | null
+  /** Last rate/concurrency limit event. */
+  rateLimit: {
+    at: number
+    sessionID: string | null
+    message: string | null
+    parallelLimit: number
+    cooldownUntil: number
+  } | null
+  /** Actionable hint for the agent/user when execution should continue with constraints. */
+  executionHint: string | null
 }
 
 export type QueueTask = {

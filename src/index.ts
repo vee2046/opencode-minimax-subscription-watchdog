@@ -80,6 +80,14 @@ export interface WatchdogOptions {
   idleStart?: string
   /** Idle window end, "HH:MM" local time. Default "05:00" (crosses midnight). */
   idleEnd?: string
+  /**
+   * Maximum concurrent MiniMax sub-tasks when a rate/concurrency limit is hit.
+   * Used in recovery guidance; MiniMax does not expose this via the remains API,
+   * so this is a configurable/adaptive hint. Default 2.
+   */
+  maxParallelSubtasks?: number
+  /** Cooldown after a rate-limit (2062/429 rate limit) error before retrying (ms). Default 30000. */
+  rateLimitCooldownMs?: number
 }
 
 interface WatchdogState {
@@ -115,6 +123,43 @@ interface WatchdogState {
   ownerVersion?: number
   /** Last quota snapshot, so any instance can answer the status RPC from storage. */
   lastWindows?: WatchdogStatus["windows"]
+  /** Last /watchdog-on|off control request applied by the owner. */
+  lastControlID?: string
+  lastControlAt?: number
+  /**
+   * Set by /watchdog-on when there are sessions waiting to continue. The owner
+   * only calls resume() after the next quota check confirms the window is back.
+   */
+  pendingResume?: boolean
+  /** Last rate-limit (2062/429 concurrency) event, for status/guidance. */
+  rateLimit?: {
+    at: number
+    sessionID?: string
+    message?: string
+    /** Recommended parallel subtask limit after this rate limit. */
+    parallelLimit: number
+    /** When it is safe to retry (epoch ms). */
+    cooldownUntil: number
+  }
+  /**
+   * Why the current pause happened. "threshold" = the percentage threshold was
+   * reached; "quota-error" = the upstream returned a quota error before the
+   * percentage caught up. The pause message must reflect the real cause.
+   */
+  pauseCause?: "threshold" | "quota-error"
+}
+
+/**
+ * A manual on/off request. Commands may be served by any plugin instance (often
+ * a dormant one), so they must never write the whole state: they only drop this
+ * small request and the owner applies it on its next tick.
+ */
+interface WatchdogControl {
+  desiredMode: "ok" | "disabled"
+  at: number
+  requestID: string
+  /** /watchdog-on should continue the sessions that were stopped by a pause. */
+  pendingResume?: boolean
 }
 
 /** Sessions that were stopped by a pause and must be resumed. Append-only until a resume. */
@@ -131,6 +176,8 @@ const STOPPED_KEY = "stopped"
 const DISPATCH_KEY = "dispatch"
 /** Set by any instance that saw a real quota error; the owner turns it into a pause. */
 const PAUSE_REQUEST_KEY = "pauseRequest"
+/** Manual /watchdog-on|off request; only the owner applies it. */
+const CONTROL_KEY = "control"
 /** How long an instance stays the owner without refreshing its heartbeat. */
 const LEASE_MS = 180_000
 /** Bumped whenever the shared state layout changes incompatibly. */
@@ -171,7 +218,7 @@ function log(message: string): void {
 /** One row of the stop/resume history shown in the generated report. */
 interface WatchdogEvent {
   at: number
-  kind: "paused" | "stopped" | "blocked" | "resumed" | "resume-sent" | "resume-failed"
+  kind: "paused" | "stopped" | "blocked" | "resumed" | "resume-sent" | "resume-failed" | "control"
   sessionID?: string
   title?: string
   detail?: string
@@ -184,6 +231,7 @@ const EVENT_LABELS: Record<WatchdogEvent["kind"], string> = {
   resumed: "恢复监控",
   "resume-sent": "自动继续",
   "resume-failed": "继续失败",
+  control: "手动切换",
 }
 
 const EVENT_COLORS: Record<WatchdogEvent["kind"], string> = {
@@ -193,6 +241,7 @@ const EVENT_COLORS: Record<WatchdogEvent["kind"], string> = {
   resumed: "#22c55e",
   "resume-sent": "#3b82f6",
   "resume-failed": "#a855f7",
+  control: "#64748b",
 }
 
 function escapeHtml(value: string): string {
@@ -426,19 +475,46 @@ interface QuotaErrorLike {
 }
 
 /**
- * True when the error means "the subscription is exhausted" (HTTP 429 or an
- * explicit quota wording). HTTP 529 / business code 2064 is an upstream
- * overload, not a quota problem, and must not pause the watchdog.
+ * Classifies provider errors so rate/concurrency limits are not treated as
+ * subscription exhaustion. MiniMax 2062 "Token Plan 速率限制" means too many
+ * concurrent/rate-limited requests while quota may still remain.
  */
-function isQuotaError(error?: QuotaErrorLike): boolean {
-  if (!error) return false
+function classifyProviderError(
+  error?: QuotaErrorLike,
+): "quota" | "rate_limit" | "overload" | "none" {
+  if (!error) return "none"
   const status = error.status ?? 0
   const text = `${error.message ?? ""} ${stringifyBody(error.response?.body)}`.toLowerCase()
   const overloadWords = ["负载", "高峰", "overload", "529", "2064", "busy"]
-  if (overloadWords.some((word) => text.includes(word))) return false
-  if (status === 429) return true
-  const quotaWords = ["额度", "余额", "配额", "quota", "insufficient", "rate limit", "too many requests", "limit exceeded", "billing"]
-  return quotaWords.some((word) => text.includes(word.toLowerCase()))
+  if (overloadWords.some((word) => text.includes(word))) return "overload"
+
+  // MiniMax 2062 is a Token Plan rate/concurrency limit; quota may still remain.
+  const rateLimitSignals = ["2062", "速率限制", "concurrency", "并发", "rate limit", "too many requests"]
+  const isRateLimit = rateLimitSignals.some((word) => text.includes(word.toLowerCase()))
+  const quotaWords = [
+    "额度不足",
+    "余额不足",
+    "配额不足",
+    "quota exceeded",
+    "insufficient_quota",
+    "insufficient quota",
+    "billing",
+    "exceeded your plan",
+    "plan limit exceeded",
+  ]
+  const isQuotaExhausted = quotaWords.some((word) => text.includes(word.toLowerCase()))
+
+  if (isRateLimit && !isQuotaExhausted) return "rate_limit"
+  if (isQuotaExhausted) return "quota"
+  // Unknown 429: be conservative and treat as quota exhaustion (old behavior),
+  // because pausing is safer than burning through remaining subscription quota.
+  if (status === 429) return "quota"
+  return "none"
+}
+
+/** True when the error means "the subscription is exhausted". */
+function isQuotaError(error?: QuotaErrorLike): boolean {
+  return classifyProviderError(error) === "quota"
 }
 
 function formatWhen(epochMs: number | undefined): string {
@@ -478,6 +554,8 @@ export default Plugin.define({
       idleAutoExecute: true,
       idleStart: "22:00",
       idleEnd: "05:00",
+      maxParallelSubtasks: 2,
+      rateLimitCooldownMs: 30_000,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
     }
@@ -598,6 +676,7 @@ export default Plugin.define({
      */
     function buildStatus(fresh?: WatchdogState): WatchdogStatus {
       const snapshot = fresh && typeof fresh.mode === "string" ? fresh : state
+      const rl = snapshot.rateLimit
       return {
         mode: snapshot.mode,
         endpoint,
@@ -609,7 +688,23 @@ export default Plugin.define({
         stoppedSessions: Array.isArray(snapshot.stoppedSessions) ? snapshot.stoppedSessions.length : 0,
         lastCheckMs: snapshot.lastCheckMs ?? null,
         lastError: snapshot.lastError ?? null,
+        heartbeatAt: typeof snapshot.ownerBeatAt === "number" ? snapshot.ownerBeatAt : null,
+        heartbeatStaleAfterMs: LEASE_MS,
         pausedMarker: options.pausedMarker,
+        pauseCause: snapshot.pauseCause ?? null,
+        rateLimit: rl
+          ? {
+              at: rl.at,
+              sessionID: rl.sessionID ?? null,
+              message: rl.message ?? null,
+              parallelLimit: typeof rl.parallelLimit === "number" ? rl.parallelLimit : options.maxParallelSubtasks ?? 2,
+              cooldownUntil: rl.cooldownUntil,
+            }
+          : null,
+        executionHint:
+          rl && typeof rl.cooldownUntil === "number" && rl.cooldownUntil > Date.now()
+            ? rateLimitMessage(rl)
+            : null,
       }
     }
 
@@ -627,9 +722,9 @@ export default Plugin.define({
     // come from storage rather than from this instance's memory.
     let stateCache: { at: number; value: WatchdogState | undefined } | undefined
 
-    async function readState(): Promise<WatchdogState | undefined> {
+    async function readState(force = false): Promise<WatchdogState | undefined> {
       const now = Date.now()
-      if (stateCache && now - stateCache.at < STATE_CACHE_MS) return stateCache.value
+      if (!force && stateCache && now - stateCache.at < STATE_CACHE_MS) return stateCache.value
       try {
         const value = (await ctx.storage.get(STORAGE_KEY)) as WatchdogState | undefined
         stateCache = { at: now, value }
@@ -681,6 +776,119 @@ export default Plugin.define({
       } catch {
         return undefined
       }
+    }
+
+    async function readStoppedLedger(): Promise<StoppedEntry[]> {
+      try {
+        const current = (await ctx.storage.get(STOPPED_KEY)) as StoppedEntry[] | undefined
+        return Array.isArray(current)
+          ? current.filter((entry) => entry && typeof entry.sessionID === "string")
+          : []
+      } catch {
+        return []
+      }
+    }
+
+    /** Number of sessions that /watchdog-on would have to continue. */
+    async function pendingResumeCount(): Promise<number> {
+      // Read storage directly (not the 1.5s readState cache): a command may run
+      // immediately after a pause persisted the stopped list.
+      let fresh: WatchdogState | undefined
+      try {
+        fresh = (await ctx.storage.get(STORAGE_KEY)) as WatchdogState | undefined
+      } catch {
+        fresh = state
+      }
+      const ids = new Set<string>()
+      for (const entry of fresh?.stoppedSessions ?? []) ids.add(entry.sessionID)
+      for (const sessionID of fresh?.resumeQueue ?? []) ids.add(sessionID)
+      if (fresh?.resumeActive) ids.add(fresh.resumeActive)
+      for (const entry of await readStoppedLedger()) ids.add(entry.sessionID)
+      return ids.size
+    }
+
+    async function readControl(): Promise<WatchdogControl | undefined> {
+      try {
+        const value = (await ctx.storage.get(CONTROL_KEY)) as Partial<WatchdogControl> | undefined
+        if (!value || typeof value !== "object") return undefined
+        if (value.desiredMode !== "ok" && value.desiredMode !== "disabled") return undefined
+        if (typeof value.at !== "number" || typeof value.requestID !== "string") return undefined
+        return value as WatchdogControl
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * Writes a control request. Any instance may do this; it never touches the
+     * owner's state, heartbeat, windows or dispatch map.
+     */
+    async function writeControl(desiredMode: WatchdogControl["desiredMode"], pendingResume = false): Promise<WatchdogControl> {
+      const control: WatchdogControl = {
+        desiredMode,
+        at: Date.now(),
+        requestID: randomUUID(),
+        ...(pendingResume ? { pendingResume: true } : {}),
+      }
+      await ctx.storage.set(CONTROL_KEY, control as never)
+      log(`control written: ${desiredMode}${pendingResume ? " (pending resume)" : ""} by instance ${instanceID}`)
+      return control
+    }
+
+    /**
+     * Applies a pending manual request. Only the owner calls this. The request
+     * id is persisted with the state so a stale copy cannot replay an old on/off
+     * after a plugin reload.
+     */
+    async function applyControl(): Promise<WatchdogControl["desiredMode"] | undefined> {
+      const control = await readControl()
+      if (!control || control.requestID === state.lastControlID) return undefined
+      state.lastControlID = control.requestID
+      state.lastControlAt = control.at
+      if (control.desiredMode === "disabled") {
+        const abandoned = new Set<string>()
+        for (const entry of state.stoppedSessions) abandoned.add(entry.sessionID)
+        for (const sessionID of state.resumeQueue ?? []) abandoned.add(sessionID)
+        if (state.resumeActive) abandoned.add(state.resumeActive)
+        for (const entry of await readStoppedLedger()) abandoned.add(entry.sessionID)
+
+        state.mode = "disabled"
+        state.pausedAt = undefined
+        state.recheckAt = undefined
+        state.pauseCause = undefined
+        state.lastError = undefined
+        state.stoppedSessions = []
+        state.resumeQueue = []
+        state.resumeActive = undefined
+        state.resumeActiveAt = undefined
+        state.pendingResume = false
+        resumeAttempts.clear()
+        try {
+          // /watchdog-off means "stop managing": do not let an old ledger
+          // resurrect sessions after the user explicitly turned it off.
+          await ctx.storage.set(STOPPED_KEY, [])
+          await ctx.storage.remove(PAUSE_REQUEST_KEY)
+        } catch {}
+        await persist()
+        await announceFresh()
+        log(`CONTROL: disabled by ${control.requestID}; abandoned ${abandoned.size} pending session(s)`)
+        if (abandoned.size > 0) {
+          void recordEvent("control", undefined, `手动停用监控，放弃续跑 ${abandoned.size} 个会话`)
+        }
+        return "disabled"
+      }
+
+      state.mode = "ok"
+      state.pausedAt = undefined
+      state.recheckAt = undefined
+      state.lastError = undefined
+      // The command decided this from the current stopped/ledger lists; do not
+      // keep a stale true from an earlier request.
+      state.pendingResume = Boolean(control.pendingResume)
+      await persist()
+      await announceFresh()
+      log(`CONTROL: enabled by ${control.requestID}${control.pendingResume ? " (pending resume)" : ""}`)
+      return "ok"
     }
 
     /**
@@ -785,9 +993,11 @@ export default Plugin.define({
       } catch {
         // A failed read must never stop the watchdog.
       }
+      const alreadyOwner = state.owner === instanceID
       state.owner = instanceID
       state.ownerBeatAt = Date.now()
       state.ownerVersion = LEASE_VERSION
+      if (!alreadyOwner) log(`instance ${instanceID} took the lease (owner version ${LEASE_VERSION})`)
       return true
     }
 
@@ -800,13 +1010,13 @@ export default Plugin.define({
     let hookRegistrations: { dispose(): Promise<void> }[] = []
     async function registerRpc() {
       return ctx.rpc.register(WatchdogRpc, {
-        status: async () => buildStatus(await readState()),
+        status: async () => buildStatus(await readState(true)),
         report: async () => writeReport(),
         queueList: async () => {
           // The route may be answered by a non-owner instance; read the queue
           // from storage so the panel never shows a stale copy.
           await queue.syncFromStorage()
-          const fresh = await readState()
+          const fresh = await readState(true)
           return { ...queue.snapshot(), mode: fresh?.mode ?? state.mode }
         },
         queueAdd: async (input: unknown) => {
@@ -855,6 +1065,15 @@ export default Plugin.define({
       void rpcRegistration.events.emit("updated", buildStatus()).catch((error) => {
         log(`rpc event emit failed: ${error instanceof Error ? error.message : String(error)}`)
       })
+    }
+    /** Emits the status read from storage, for commands served by a dormant instance. */
+    async function announceFresh(): Promise<void> {
+      if (!rpcRegistration) return
+      try {
+        await rpcRegistration.events.emit("updated", buildStatus(await readState(true)))
+      } catch (error) {
+        log(`rpc event emit failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     function announceQueue(): void {
       if (!rpcRegistration) return
@@ -948,17 +1167,64 @@ export default Plugin.define({
       return key
     }
 
-    function pauseReasonMessage(evaluation: Evaluation): string {
-      const reset = state.recheckAt
-      return `MiniMax 额度已用 ${evaluation.usedPercent}%（阈值 ${options.stopPercentUsed}%），已自动停止所有任务。预计 ${formatWhen(reset)} 窗口刷新后自动恢复；如需立即恢复请执行 /watchdog-off`
+    /**
+     * Explains why the tasks are paused. The recovery hint must name the right
+     * command: /watchdog-off disables the watchdog and abandons the pending
+     * resume list, so it must never be advertised as "resume now" — that is
+     * /watchdog-on.
+     */
+    function pauseReasonMessage(evaluation: Evaluation, cause?: "threshold" | "quota-error"): string {
+      // The reset time may live in another instance's state, so fall back to
+      // the evaluation and the last known window reset instead of printing
+      // "未知".
+      const reset = evaluation.nextResetAt ?? state.recheckAt ?? nextWindowResetAt(Date.now())
+      const used = evaluation.usedPercent
+      const effectiveCause = cause ?? state.pauseCause ?? "threshold"
+      const quotaPart =
+        effectiveCause === "quota-error"
+          ? // The percentage threshold was not reached; the upstream itself
+            // rejected the request. Printing "已用 54%（阈值 95%）" would look
+            // self-contradictory and hide the real cause.
+            "MiniMax 返回额度不足错误（上游已拒绝请求），已自动停止所有任务以避免继续消耗额度"
+          : typeof used === "number"
+            ? `MiniMax 额度已用 ${used}%（阈值 ${options.stopPercentUsed}%）`
+            : `MiniMax 额度已达阈值 ${options.stopPercentUsed}%`
+      return `${quotaPart}，已自动停止所有任务。预计 ${formatWhen(reset)} 额度窗口刷新后自动恢复；如需立即恢复请执行 /watchdog-on（会先复查额度再续跑被停止的会话）。/watchdog-off 是彻底停用监控并放弃续跑，不要用它来恢复。`
     }
 
-    async function pause(evaluation: Evaluation): Promise<void> {
+    function rateLimitMessage(detail?: { message?: string; parallelLimit?: number; cooldownUntil?: number }): string {
+      const parallel = Math.max(1, detail?.parallelLimit ?? options.maxParallelSubtasks ?? 2)
+      const cooldown = detail?.cooldownUntil ? formatWhen(detail.cooldownUntil) : `${Math.round((options.rateLimitCooldownMs ?? 30_000) / 1000)} 秒后`
+      const reason = detail?.message ? `（${detail.message}）` : ""
+      return `MiniMax Token Plan 速率/并发限制${reason}。当前订阅额度可能仍有剩余，这不是额度耗尽。请继续任务，但调整执行策略：暂停新增并行子任务，改为串行编排；同一时刻最多 ${parallel} 个子任务。请等待至 ${cooldown} 再重试刚失败的步骤，不要重复已完成的改动。`
+    }
+
+    /** Earliest future reset known from the last quota snapshot, if any. */
+    function nextWindowResetAt(now: number): number | undefined {
+      const resets = (state.lastWindows ?? [])
+        .map((window) => window.resetsAt)
+        .filter((value): value is number => typeof value === "number" && value > now)
+      return resets.length > 0 ? Math.min(...resets) : undefined
+    }
+
+    async function pause(evaluation: Evaluation, cause: "threshold" | "quota-error" = "threshold"): Promise<void> {
       const now = Date.now()
       state.mode = "paused"
       state.pausedAt = now
-      state.recheckAt = evaluation.nextResetAt ?? now + Math.max(options.pollMs, 15_000)
-      const stopped = new Set(state.stoppedSessions.map((s) => s.sessionID))
+      state.pauseCause = cause
+      // A quota error may arrive before the first poll, so there is no
+      // nextResetAt; use the last known window reset rather than re-checking
+      // every minute against an already exhausted window.
+      state.recheckAt =
+        evaluation.nextResetAt ?? nextWindowResetAt(now) ?? now + Math.max(options.pollMs, 15_000)
+      // Include the append-only ledger: a quota error may have been recorded by
+      // another instance whose write has not reached this instance's state yet.
+      // Otherwise a session that is already waiting for resume would be
+      // interrupted a second time when /watchdog-on re-pauses.
+      const ledger = await readStoppedLedger()
+      const stopped = new Set(
+        [...state.stoppedSessions, ...ledger].map((entry) => entry.sessionID),
+      )
       // Live sessions come from the shared dispatch key, not from this
       // instance's memory: the hooks that record dispatches may be served by a
       // different plugin instance.
@@ -983,7 +1249,7 @@ export default Plugin.define({
       )
       await persist()
       announce()
-      log(`PAUSED: ${pauseReasonMessage(evaluation)} [live sessions interrupted: ${live.length}]`)
+      log(`PAUSED: ${pauseReasonMessage(evaluation, cause)} [live sessions interrupted: ${live.length}]`)
     }
 
     /**
@@ -1052,10 +1318,14 @@ export default Plugin.define({
       state.mode = "ok"
       state.pausedAt = undefined
       state.recheckAt = undefined
+      state.pauseCause = undefined
       state.stoppedSessions = []
       state.resumeQueue = ids
       state.resumeActive = undefined
       state.resumeActiveAt = undefined
+      state.pendingResume = false
+      // A session that was stopped again gets a fresh retry budget.
+      for (const sessionID of ids) resumeAttempts.delete(sessionID)
       await persist()
       announce()
       log(`RESUMED: quota recovered (${state.lastWorstPercentRemaining ?? "?"}% remaining); ${ids.length} session(s) to continue`)
@@ -1071,20 +1341,34 @@ export default Plugin.define({
     async function tick(): Promise<void> {
       if (retired) return
       if (!(await ensureOwner())) return
+      // Apply a manual on/off before anything else: /watchdog-on must wake the
+      // owner even when its in-memory mode was still "disabled".
+      const applied = await applyControl()
+      if (state.mode === "disabled") {
+        // A disabled owner still has to refresh its heartbeat, otherwise every
+        // dormant instance takes the lease over every LEASE_MS (3 minutes).
+        // applyControl() already persisted when it applied a new "disabled".
+        if (applied !== "disabled") await persist()
+        return
+      }
       // A quota error reported to another instance's retry hook is turned into a
       // real pause here, where the timers and the resume chain live.
       const requested = await takePauseRequest()
       if (requested !== undefined && state.mode === "ok") {
-        await pause({
-          status: "exhausted",
-          usedPercent: state.lastWorstPercentRemaining !== undefined ? 100 - state.lastWorstPercentRemaining : options.stopPercentUsed,
-          worstPercentRemaining: state.lastWorstPercentRemaining,
-          rows: [],
-          nextResetAt: state.recheckAt,
-        })
+        await pause(
+          {
+            status: "exhausted",
+            usedPercent: state.lastWorstPercentRemaining !== undefined ? 100 - state.lastWorstPercentRemaining : options.stopPercentUsed,
+            worstPercentRemaining: state.lastWorstPercentRemaining,
+            rows: [],
+            nextResetAt: state.recheckAt,
+          },
+          // The upstream returned a quota error while the percentage was still
+          // below the threshold: that is the real cause of this pause.
+          "quota-error",
+        )
         return
       }
-      if (state.mode === "disabled") return
       const now = Date.now()
       for (const [sessionID, at] of lastDispatch) {
         if (now - at > 60 * 60_000) lastDispatch.delete(sessionID)
@@ -1111,6 +1395,7 @@ export default Plugin.define({
       } catch (error) {
         state.lastError = error instanceof Error ? error.message : String(error)
         log(`poll failed: ${state.lastError}`)
+        await persist()
         announce()
         return
       }
@@ -1121,6 +1406,12 @@ export default Plugin.define({
       }
       if (state.mode !== "paused" && evaluation.status === "exhausted") {
         await pause(evaluation)
+        return
+      }
+      if (state.mode === "ok" && state.pendingResume && evaluation.status !== "exhausted") {
+        // /watchdog-on was requested while sessions were waiting. The quota is
+        // confirmed healthy, so continue them now (resume() clears the flag).
+        await resume()
         return
       }
       announce()
@@ -1261,13 +1552,18 @@ export default Plugin.define({
               void recordEvent("blocked", event.sessionID, "额度暂停中，拦截了新的模型请求")
               const worst = fresh.lastWorstPercentRemaining
               throw new Error(
-                `[quota-watchdog] ${pauseReasonMessage({
-                  status: "exhausted",
-                  usedPercent: worst !== undefined ? 100 - worst : options.stopPercentUsed,
-                  worstPercentRemaining: worst,
-                  rows: [],
-                  nextResetAt: fresh.recheckAt,
-                })}`,
+                `[quota-watchdog] ${pauseReasonMessage(
+                  {
+                    status: "exhausted",
+                    usedPercent: worst !== undefined ? 100 - worst : options.stopPercentUsed,
+                    worstPercentRemaining: worst,
+                    rows: [],
+                    nextResetAt: fresh.recheckAt,
+                  },
+                  // Read the cause from storage: this hook may be served by a
+                  // dormant instance whose memory predates the pause.
+                  fresh.pauseCause,
+                )}`,
               )
             }
           }
@@ -1293,15 +1589,30 @@ export default Plugin.define({
             event.decision = { retry: false }
             return
           }
-          // A real quota error (HTTP 429 / quota wording) is ground truth: pause
-          // right away and remember the session so it gets resumed later.
-          // The model must match explicitly here: a 429 from another provider
-          // (e.g. the OpenCode free pool) must not stop MiniMax work.
+          // Distinguish rate/concurrency limits from real quota exhaustion.
+          // 2062 "Token Plan 速率限制" can happen while quota remains; pausing
+          // globally would be a false stop and gives misleading recovery advice.
           if (!event.model || !matchesModelFilter(event.model)) return
-          if (!isQuotaError(event.error)) return
+          const kind = classifyProviderError(event.error)
+          if (kind === "none" || kind === "overload") return
           event.decision = { retry: false }
           const sessionID = event.sessionID
-          log(`quota error in session ${sessionID}: ${event.error?.message ?? "unknown error"}`)
+          const message = event.error?.message ?? "unknown error"
+
+          if (kind === "rate_limit") {
+            const currentLimit = state.rateLimit?.parallelLimit ?? options.maxParallelSubtasks ?? 2
+            const parallelLimit = Math.max(1, Math.min(currentLimit, 2))
+            const cooldownUntil = Date.now() + Math.max(options.rateLimitCooldownMs ?? 30_000, 15_000)
+            state.rateLimit = { at: Date.now(), sessionID, message, parallelLimit, cooldownUntil }
+            await persist()
+            log(`rate limit in session ${sessionID}: ${message}; parallel<=${parallelLimit} until ${formatWhen(cooldownUntil)}`)
+            void recordEvent("blocked", sessionID, `速率/并发限制(2062)：请串行执行，最多 ${parallelLimit} 个子任务，${formatWhen(cooldownUntil)} 后重试失败步骤`)
+            announce()
+            // Do not pause quota watchdog; inform the model/user with actionable guidance.
+            throw new Error(`[quota-watchdog] ${rateLimitMessage(state.rateLimit)}`)
+          }
+
+          log(`quota exhaustion in session ${sessionID}: ${message}`)
           // The ledger is what guarantees the session is resumed, and it is
           // written by whichever instance happens to serve the hook.
           await recordStopped(sessionID)
@@ -1309,6 +1620,10 @@ export default Plugin.define({
             state.mode = "paused"
             state.pausedAt = state.pausedAt ?? Date.now()
             state.recheckAt = Date.now() + Math.max(options.pollMs, 15_000)
+            state.lastError = message
+            // The percentage threshold was not reached: the upstream itself
+            // rejected the request. Say so instead of claiming the quota ran out.
+            state.pauseCause = "quota-error"
             await persist()
             announce()
           } else {
@@ -1329,26 +1644,38 @@ export default Plugin.define({
       }),
     )
 
-    function statusText(): string {
+    async function statusText(): Promise<string> {
+      // The command may be served by a dormant instance whose memory predates
+      // the last on/off; storage is the shared source of truth.
+      const snapshot = (await readState(true)) ?? state
       const lines = [
         `**quota-watchdog 状态**`,
-        `- 模式: ${state.mode === "ok" ? "监控中" : state.mode === "paused" ? "已暂停任务（额度到达阈值）" : "已停用 (/watchdog-on 开启)"}`,
+        `- 模式: ${snapshot.mode === "ok" ? "监控中" : snapshot.mode === "paused" ? "已暂停任务（额度到达阈值）" : "已停用 (/watchdog-on 开启)"}`,
         `- 监控: ${endpoint === "cn" ? "MiniMax 国内版" : "MiniMax 国际版"}，integration "${options.integrationID}"`,
         `- 阈值: 已用 >= ${options.stopPercentUsed}% 时停止任务（windows: ${options.windows.join(", ")}）`,
         `- 轮询: 每 ${Math.round(options.pollMs / 1000)} 秒`,
       ]
-      if (state.lastWorstPercentRemaining !== undefined) {
-        lines.push(`- 最近额度: 剩余 ${state.lastWorstPercentRemaining}%（${formatWhen(state.lastCheckMs)} 查询）`)
+      if (snapshot.lastWorstPercentRemaining !== undefined) {
+        lines.push(`- 最近额度: 剩余 ${snapshot.lastWorstPercentRemaining}%（${formatWhen(snapshot.lastCheckMs)} 查询）`)
       }
-      if (state.mode === "paused") {
-        lines.push(`- 预计恢复: ${formatWhen(state.recheckAt)}`)
-        lines.push(`- 已停止会话: ${state.stoppedSessions.length} 个`)
+      if (snapshot.mode === "paused") {
+        lines.push(`- 预计恢复: ${formatWhen(snapshot.recheckAt)}`)
+        lines.push(`- 已停止会话: ${(snapshot.stoppedSessions ?? []).length} 个`)
+        lines.push(
+          snapshot.pauseCause === "quota-error"
+            ? "- 暂停原因: 上游返回额度不足错误（用量百分比未达阈值，额度接口可能滞后）"
+            : "- 暂停原因: 额度用量达到阈值",
+        )
+        lines.push("- 立即恢复: 执行 /watchdog-on（会先复查额度再续跑被停止的会话）")
       }
-      if (state.lastError) lines.push(`- 最近错误: ${state.lastError}`)
+      if (snapshot.lastError) lines.push(`- 最近错误: ${snapshot.lastError}`)
       return lines.join("\n")
     }
 
-    function queueText(): string {
+    async function queueText(): Promise<string> {
+      try {
+        await queue.syncFromStorage()
+      } catch {}
       const snapshot = queue.snapshot()
       const lines = [
         `**任务队列**`,
@@ -1369,7 +1696,7 @@ export default Plugin.define({
         name: "watchdog-status",
         description: "quota-watchdog: show MiniMax quota watchdog state",
         execute: async ({ sessionID }) => {
-          const text = statusText()
+          const text = await statusText()
           log(`status requested\n${text}`)
           try {
             await ctx.session.synthetic({ sessionID, text })
@@ -1382,18 +1709,34 @@ export default Plugin.define({
         name: "watchdog-off",
         description: "quota-watchdog: stop monitoring and unblock tasks",
         execute: async ({ sessionID }) => {
-          state.mode = "disabled"
-          state.pausedAt = undefined
-          state.recheckAt = undefined
-          state.stoppedSessions = []
-          state.resumeQueue = []
-          state.resumeActive = undefined
-          state.resumeActiveAt = undefined
-          await persist()
-          announce()
-          log("disabled by /watchdog-off")
+          // This command may be served by a dormant instance. Never write the
+          // whole state from here: drop a control request and let the owner
+          // apply it on its next tick. Clearing the ledger immediately stops an
+          // old pause from resurrecting sessions after an explicit off.
+          const pending = await pendingResumeCount()
+          const control = await writeControl("disabled")
+          // Let the owner see the old ledger while applying the control (for
+          // accurate abandonment logging), then clear it here as well so a
+          // dormant command takes effect even if the owner is gone.
+          if (!retired) await applyControl()
           try {
-            await ctx.session.synthetic({ sessionID, text: "quota-watchdog 已停用，任务恢复放行。" })
+            await ctx.storage.set(STOPPED_KEY, [])
+            await ctx.storage.remove(PAUSE_REQUEST_KEY)
+          } catch {}
+          resumeAttempts.clear()
+          await announceFresh()
+          log(
+            `disabled by /watchdog-off (instance ${instanceID}, owner=${!retired}, control=${control.requestID}, abandoned=${pending})`,
+          )
+          void recordEvent("control", undefined, `手动停用监控${pending > 0 ? `，放弃续跑 ${pending} 个会话` : ""}`)
+          try {
+            await ctx.session.synthetic({
+              sessionID,
+              text:
+                pending > 0
+                  ? `quota-watchdog 已停用监控，任务恢复放行。${pending} 个待续跑会话已放弃；如需继续它们，请执行 /watchdog-on 并确认额度可用。`
+                  : "quota-watchdog 已停用监控，任务恢复放行。如需重新开启监控，请执行 /watchdog-on。",
+            })
           } catch {}
         },
       })
@@ -1401,13 +1744,37 @@ export default Plugin.define({
         name: "watchdog-on",
         description: "quota-watchdog: resume monitoring MiniMax quota",
         execute: async ({ sessionID }) => {
-          state.mode = "ok"
-          await persist()
-          announce()
-          log("enabled by /watchdog-on")
-          void tick()
+          // Same rule as /watchdog-off: the command instance may be dormant, so
+          // it only records intent. If sessions were stopped, the owner checks
+          // the quota first and only then continues them.
+          const pending = await pendingResumeCount()
+          const control = await writeControl("ok", pending > 0)
           try {
-            await ctx.session.synthetic({ sessionID, text: "quota-watchdog 已开启，继续监控 MiniMax 额度。" })
+            await ctx.storage.remove(PAUSE_REQUEST_KEY)
+          } catch {}
+          if (!retired) {
+            await applyControl()
+            void tick().catch((error) => {
+              log(`tick after /watchdog-on failed: ${error instanceof Error ? error.message : String(error)}`)
+            })
+          }
+          await announceFresh()
+          log(
+            `enabled by /watchdog-on (instance ${instanceID}, owner=${!retired}, control=${control.requestID}, pending=${pending})`,
+          )
+          void recordEvent(
+            "control",
+            undefined,
+            pending > 0 ? `手动开启监控，额度恢复后续跑 ${pending} 个会话` : "手动开启监控",
+          )
+          try {
+            await ctx.session.synthetic({
+              sessionID,
+              text:
+                pending > 0
+                  ? `quota-watchdog 已开启监控；复查额度可用后会自动续跑 ${pending} 个被停止的会话。`
+                  : "quota-watchdog 已开启，继续监控 MiniMax 额度。",
+            })
           } catch {}
         },
       })
@@ -1415,7 +1782,7 @@ export default Plugin.define({
         name: "tasks",
         description: "quota-watchdog: list the task queue",
         execute: async ({ sessionID }) => {
-          const text = queueText()
+          const text = await queueText()
           log(`queue status requested\n${text}`)
           try {
             await ctx.session.synthetic({ sessionID, text })

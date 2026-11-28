@@ -67,6 +67,27 @@ function formatDuration(ms: number): string {
   return `${hours} 小时 ${minutes} 分`
 }
 
+/** Older server builds do not send heartbeat fields; do not warn until they do. */
+function hasHeartbeatStatus(current: WatchdogStatus): boolean {
+  return typeof current.heartbeatAt === "number" || typeof current.heartbeatStaleAfterMs === "number"
+}
+
+/** The owner writes a heartbeat on every poll; a stale one means monitoring stopped. */
+function heartbeatStopped(current: WatchdogStatus, at: number): boolean {
+  if (!hasHeartbeatStatus(current)) return false
+  if (typeof current.heartbeatAt !== "number") return true
+  return at - current.heartbeatAt > (current.heartbeatStaleAfterMs || 180_000)
+}
+
+/** Compact age of the last heartbeat, for the pill bubble. */
+function heartbeatAgeText(current: WatchdogStatus, at: number): string {
+  if (typeof current.heartbeatAt !== "number") return "无心跳记录"
+  const age = Math.max(0, at - current.heartbeatAt)
+  if (age < 60_000) return `${Math.max(1, Math.round(age / 1000))} 秒前`
+  if (age < 3_600_000) return `${Math.round(age / 60_000)} 分钟前`
+  return `${Math.round(age / 3_600_000)} 小时前`
+}
+
 export default Plugin.define({
   setup(ctx) {
     const [status, setStatus] = createSignal<WatchdogStatus | null>(null)
@@ -443,21 +464,32 @@ export default Plugin.define({
                 padding: "2px 8px",
                 "border-radius": "999px",
                 background:
-                  !status() || status()!.mode === "disabled"
-                    ? "rgba(127,127,127,.2)"
-                    : status()!.mode === "paused"
-                      ? "rgba(239,68,68,.15)"
-                      : "rgba(34,197,94,.15)",
-                color: !status() || status()!.mode === "disabled" ? "inherit" : status()!.mode === "paused" ? "#ef4444" : "#22c55e",
+                  status() && heartbeatStopped(status()!, now())
+                    ? "rgba(245,158,11,.18)"
+                    : !status() || status()!.mode === "disabled"
+                      ? "rgba(127,127,127,.2)"
+                      : status()!.mode === "paused"
+                        ? "rgba(239,68,68,.15)"
+                        : "rgba(34,197,94,.15)",
+                color:
+                  status() && heartbeatStopped(status()!, now())
+                    ? "#f59e0b"
+                    : !status() || status()!.mode === "disabled"
+                      ? "inherit"
+                      : status()!.mode === "paused"
+                        ? "#ef4444"
+                        : "#22c55e",
               }}
             >
               {!status()
                 ? "加载中"
-                : status()!.mode === "ok"
-                  ? "监控中"
-                  : status()!.mode === "paused"
-                    ? `${status()!.pausedMarker || "⛔"} 已暂停任务`
-                    : "已停用"}
+                : heartbeatStopped(status()!, now())
+                  ? "⚠ 心跳停止"
+                  : status()!.mode === "ok"
+                    ? "监控中"
+                    : status()!.mode === "paused"
+                      ? `${status()!.pausedMarker || "⛔"} 已暂停任务`
+                      : "已停用"}
             </span>
           </div>
 
@@ -500,6 +532,28 @@ export default Plugin.define({
               <div style={{ "font-size": "11px", opacity: 0.5, "margin-top": "4px" }}>
                 更新于 {formatTime(status()!.lastCheckMs)}（{status()!.endpoint === "cn" ? "国内版" : "国际版"}）
               </div>
+              {status() && hasHeartbeatStatus(status()!) ? (
+                <div
+                  style={{
+                    "font-size": "11px",
+                    "margin-top": "4px",
+                    color: heartbeatStopped(status()!, now()) ? "#f59e0b" : "inherit",
+                    opacity: heartbeatStopped(status()!, now()) ? 1 : 0.5,
+                  }}
+                >
+                  {heartbeatStopped(status()!, now())
+                    ? `⚠ 监控心跳已停止（最近 ${heartbeatAgeText(status()!, now())}）`
+                    : `监控心跳正常（${heartbeatAgeText(status()!, now())}）`}
+                </div>
+              ) : null}
+              {status()!.rateLimit && status()!.rateLimit!.cooldownUntil > now() ? (
+                <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px", "line-height": "1.45" }}>
+                  ⚠ 速率/并发限制：最多 {status()!.rateLimit!.parallelLimit} 个并行子任务，{formatTime(status()!.rateLimit!.cooldownUntil)} 后可重试失败步骤。额度可能仍有剩余。
+                </div>
+              ) : null}
+              {status()!.executionHint && (!status()!.rateLimit || status()!.rateLimit!.cooldownUntil <= now()) ? (
+                <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px", "line-height": "1.45" }}>{status()!.executionHint}</div>
+              ) : null}
               {status()!.lastError ? (
                 <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px" }}>最近错误：{status()!.lastError}</div>
               ) : null}
@@ -678,11 +732,33 @@ export default Plugin.define({
         const current = status()
         if (!current || current.mode === "disabled" || current.worstPercentRemaining === null) return undefined
         const remaining = current.worstPercentRemaining
+        const stale = heartbeatStopped(current, now())
         const tone: ComposerPillTone =
-          current.mode === "paused" || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success"
+          stale || current.mode === "paused" || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success"
         const paused = current.mode === "paused"
         const marker = current.pausedMarker || "⛔"
+        const rateLimited = Boolean(current.rateLimit && current.rateLimit.cooldownUntil > now())
         const rows: ComposerPillRow[] = []
+        if (rateLimited) {
+          rows.push({
+            id: "rate-limit",
+            label: `⚠ 速率/并发限制（最多 ${current.rateLimit!.parallelLimit} 并行）`,
+            detail: `${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤；额度可能仍有剩余`,
+            tone: "danger",
+          })
+        }
+        if (hasHeartbeatStatus(current)) {
+          rows.push({
+            id: "heartbeat",
+            label: stale ? "⚠ 监控心跳已停止" : "监控心跳正常",
+            detail: stale
+              ? current.heartbeatAt === null
+                ? "无心跳记录"
+                : `最近 ${heartbeatAgeText(current, now())}`
+              : heartbeatAgeText(current, now()),
+            tone: stale ? "danger" : "success",
+          })
+        }
         if (paused) {
           rows.push({
             id: "paused",
@@ -706,12 +782,18 @@ export default Plugin.define({
           icon: "sidebar",
           run: () => openPanelFor(input.session),
         })
+        const suffix = stale ? " · ⚠ 心跳停止" : rateLimited ? " · ⚠ 速率限制" : ""
+        const title = stale
+          ? `⚠ 监控心跳已停止（最近 ${heartbeatAgeText(current, now())}），插件可能未在运行，额度监控不再更新。点击查看详情`
+          : rateLimited
+            ? `⚠ MiniMax 速率/并发限制：额度可能仍有剩余。请串行执行，最多 ${current.rateLimit!.parallelLimit} 个并行子任务，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
+            : paused
+              ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
+              : "MiniMax 额度（quota-watchdog）——点击查看额度详情"
         return {
-          label: paused ? `⚡ 剩余 ${remaining}% ${marker}` : `⚡ 剩余 ${remaining}%`,
-          tone,
-          title: paused
-            ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
-            : "MiniMax 额度（quota-watchdog）——点击查看额度详情",
+          label: paused ? `⚡ 剩余 ${remaining}% ${marker}${suffix}` : `⚡ 剩余 ${remaining}%${suffix}`,
+          tone: stale || rateLimited || paused || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success",
+          title,
           rows,
           run: () => openPanelFor(input.session),
         }
