@@ -548,7 +548,11 @@ export default Plugin.define({
               ) : null}
               {status()!.rateLimit && status()!.rateLimit!.cooldownUntil > now() ? (
                 <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px", "line-height": "1.45" }}>
-                  ⚠ 速率/并发限制：最多 {status()!.rateLimit!.parallelLimit} 个并行子任务，{formatTime(status()!.rateLimit!.cooldownUntil)} 后可重试失败步骤。额度可能仍有剩余。
+                  ⚠ 速率/并发限制：
+                  {status()!.rateLimit!.parallelLimit <= 1
+                    ? "同一时刻只允许 1 个子任务（完全串行）"
+                    : `同一时刻最多 ${status()!.rateLimit!.parallelLimit} 个并行子任务`}
+                  ，{formatTime(status()!.rateLimit!.cooldownUntil)} 后可重试失败步骤。额度可能仍有剩余。
                 </div>
               ) : null}
               {status()!.executionHint && (!status()!.rateLimit || status()!.rateLimit!.cooldownUntil <= now()) ? (
@@ -742,7 +746,10 @@ export default Plugin.define({
         if (rateLimited) {
           rows.push({
             id: "rate-limit",
-            label: `⚠ 速率/并发限制（最多 ${current.rateLimit!.parallelLimit} 并行）`,
+            label:
+              current.rateLimit!.parallelLimit <= 1
+                ? "⚠ 速率/并发限制（串行执行）"
+                : `⚠ 速率/并发限制（最多 ${current.rateLimit!.parallelLimit} 并行）`,
             detail: `${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤；额度可能仍有剩余`,
             tone: "danger",
           })
@@ -786,7 +793,11 @@ export default Plugin.define({
         const title = stale
           ? `⚠ 监控心跳已停止（最近 ${heartbeatAgeText(current, now())}），插件可能未在运行，额度监控不再更新。点击查看详情`
           : rateLimited
-            ? `⚠ MiniMax 速率/并发限制：额度可能仍有剩余。请串行执行，最多 ${current.rateLimit!.parallelLimit} 个并行子任务，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
+            ? `⚠ MiniMax 速率/并发限制：额度可能仍有剩余。请串行执行，${
+                current.rateLimit!.parallelLimit <= 1
+                  ? "同一时刻只允许 1 个子任务（完全串行）"
+                  : `同一时刻最多 ${current.rateLimit!.parallelLimit} 个并行子任务`
+              }，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
             : paused
               ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
               : "MiniMax 额度（quota-watchdog）——点击查看额度详情"

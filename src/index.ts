@@ -83,7 +83,7 @@ export interface WatchdogOptions {
   /**
    * Maximum concurrent MiniMax sub-tasks when a rate/concurrency limit is hit.
    * Used in recovery guidance; MiniMax does not expose this via the remains API,
-   * so this is a configurable/adaptive hint. Default 2.
+   * so this is a configurable/adaptive hint. Default 1 (fully serial).
    */
   maxParallelSubtasks?: number
   /** Cooldown after a rate-limit (2062/429 rate limit) error before retrying (ms). Default 30000. */
@@ -554,7 +554,7 @@ export default Plugin.define({
       idleAutoExecute: true,
       idleStart: "22:00",
       idleEnd: "05:00",
-      maxParallelSubtasks: 2,
+      maxParallelSubtasks: 1,
       rateLimitCooldownMs: 30_000,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
@@ -697,7 +697,7 @@ export default Plugin.define({
               at: rl.at,
               sessionID: rl.sessionID ?? null,
               message: rl.message ?? null,
-              parallelLimit: typeof rl.parallelLimit === "number" ? rl.parallelLimit : options.maxParallelSubtasks ?? 2,
+              parallelLimit: typeof rl.parallelLimit === "number" ? rl.parallelLimit : parallelLimitCap(),
               cooldownUntil: rl.cooldownUntil,
             }
           : null,
@@ -1192,11 +1192,25 @@ export default Plugin.define({
       return `${quotaPart}，已自动停止所有任务。预计 ${formatWhen(reset)} 额度窗口刷新后自动恢复；如需立即恢复请执行 /watchdog-on（会先复查额度再续跑被停止的会话）。/watchdog-off 是彻底停用监控并放弃续跑，不要用它来恢复。`
     }
 
+    /**
+     * Upper bound for parallel sub-tasks advised after a rate limit.
+     * MiniMax does not expose the concurrency limit via the remains API, so this
+     * is a configured hint. Default 1 (fully serial).
+     */
+    function parallelLimitCap(): number {
+      const configured = options.maxParallelSubtasks
+      return typeof configured === "number" && Number.isFinite(configured) ? Math.max(1, Math.floor(configured)) : 1
+    }
+
     function rateLimitMessage(detail?: { message?: string; parallelLimit?: number; cooldownUntil?: number }): string {
-      const parallel = Math.max(1, detail?.parallelLimit ?? options.maxParallelSubtasks ?? 2)
+      const parallel = Math.max(1, detail?.parallelLimit ?? parallelLimitCap())
       const cooldown = detail?.cooldownUntil ? formatWhen(detail.cooldownUntil) : `${Math.round((options.rateLimitCooldownMs ?? 30_000) / 1000)} 秒后`
       const reason = detail?.message ? `（${detail.message}）` : ""
-      return `MiniMax Token Plan 速率/并发限制${reason}。当前订阅额度可能仍有剩余，这不是额度耗尽。请继续任务，但调整执行策略：暂停新增并行子任务，改为串行编排；同一时刻最多 ${parallel} 个子任务。请等待至 ${cooldown} 再重试刚失败的步骤，不要重复已完成的改动。`
+      const rule =
+        parallel <= 1
+          ? "同一时刻只允许 1 个子任务（完全串行，不要并行派发）"
+          : `同一时刻最多 ${parallel} 个子任务`
+      return `MiniMax Token Plan 速率/并发限制${reason}。当前订阅额度可能仍有剩余，这不是额度耗尽。请继续任务，但调整执行策略：暂停新增并行子任务，改为串行编排；${rule}。请等待至 ${cooldown} 再重试刚失败的步骤，不要重复已完成的改动。`
     }
 
     /** Earliest future reset known from the last quota snapshot, if any. */
@@ -1600,13 +1614,26 @@ export default Plugin.define({
           const message = event.error?.message ?? "unknown error"
 
           if (kind === "rate_limit") {
-            const currentLimit = state.rateLimit?.parallelLimit ?? options.maxParallelSubtasks ?? 2
-            const parallelLimit = Math.max(1, Math.min(currentLimit, 2))
+            // The advised parallelism tightens while a previous rate limit is
+            // still cooling down, and relaxes back to the cap afterwards.
+            const cap = parallelLimitCap()
+            const previous = state.rateLimit
+            const previousActive =
+              previous !== undefined &&
+              typeof previous.cooldownUntil === "number" &&
+              previous.cooldownUntil > Date.now()
+            const parallelLimit = previousActive
+              ? Math.max(1, Math.min(previous.parallelLimit - 1, cap))
+              : cap
             const cooldownUntil = Date.now() + Math.max(options.rateLimitCooldownMs ?? 30_000, 15_000)
             state.rateLimit = { at: Date.now(), sessionID, message, parallelLimit, cooldownUntil }
             await persist()
             log(`rate limit in session ${sessionID}: ${message}; parallel<=${parallelLimit} until ${formatWhen(cooldownUntil)}`)
-            void recordEvent("blocked", sessionID, `速率/并发限制(2062)：请串行执行，最多 ${parallelLimit} 个子任务，${formatWhen(cooldownUntil)} 后重试失败步骤`)
+            void recordEvent(
+              "blocked",
+              sessionID,
+              `速率/并发限制(2062)：请串行执行，${parallelLimit <= 1 ? "同一时刻只允许 1 个子任务（完全串行）" : `同一时刻最多 ${parallelLimit} 个子任务`}，${formatWhen(cooldownUntil)} 后重试失败步骤`,
+            )
             announce()
             // Do not pause quota watchdog; inform the model/user with actionable guidance.
             throw new Error(`[quota-watchdog] ${rateLimitMessage(state.rateLimit)}`)
