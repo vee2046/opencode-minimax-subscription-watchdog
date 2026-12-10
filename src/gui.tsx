@@ -29,8 +29,9 @@ import { WatchdogRpc, type WatchdogStatus, type QueueSnapshot, type QueueTask } 
 
 const WINDOW_LABELS: Record<string, string> = { "5h": "5 小时窗口", weekly: "每周窗口" }
 
-function barColor(percentRemaining: number | null, mode: WatchdogStatus["mode"], stopPercentUsed: number): string {
-  if (mode === "paused") return "#ef4444"
+// Colour is per window, never global: a paused watchdog only means ONE window
+// crossed the threshold, so a healthy window must keep its own colour.
+function barColor(percentRemaining: number | null, stopPercentUsed: number): string {
   if (percentRemaining === null) return "#9ca3af"
   const used = 100 - percentRemaining
   if (used >= stopPercentUsed || percentRemaining <= 10) return "#ef4444"
@@ -496,7 +497,7 @@ export default Plugin.define({
           {status() && status()!.windows.length > 0 ? (
             <div>
               {status()!.windows.map((row) => {
-                const color = () => barColor(row.percentRemaining, status()!.mode, status()!.stopPercentUsed)
+                const color = () => barColor(row.percentRemaining, status()!.stopPercentUsed)
                 const used = () => (row.percentRemaining === null ? null : Math.round(100 - row.percentRemaining))
                 return (
                   <div style={{ margin: "10px 0" }}>
