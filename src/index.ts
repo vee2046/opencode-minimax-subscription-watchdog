@@ -15,7 +15,7 @@
  * Designed for OpenCode V2 server plugins.
  */
 import { randomUUID } from "node:crypto"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { Plugin } from "@opencode/plugin"
@@ -273,6 +273,39 @@ const LOG_FILE = join(DATA_DIR, "quota-watchdog.log")
 const EVENTS_FILE = join(DATA_DIR, "quota-watchdog-events.jsonl")
 /** Static HTML view of EVENTS_FILE, opened from the side panel. */
 const REPORT_FILE = join(DATA_DIR, "quota-watchdog-report.html")
+
+// ── companion handshake (deepseek-failover) ─────────────────────────────────
+// Plugin storage is namespaced per plugin, so the companion cannot read our kv.
+// These two files are the only channel: we publish the pause state + stopped
+// session IDs, and we read which sessions the companion currently drives so the
+// resume chain never prompts a session that is already running elsewhere.
+const STATUS_FILE = join(DATA_DIR, "quota-watchdog-status.json")
+const HANDOVER_FILE = join(DATA_DIR, "deepseek-handover.json")
+
+/**
+ * Sessions currently owned by the companion plugin. An expired lease means the
+ * companion is gone, so its sessions are ours again — that keeps a crashed
+ * companion from parking sessions forever.
+ */
+function companionSessions(): Set<string> {
+  try {
+    const raw = readFileSync(HANDOVER_FILE, "utf8")
+    const parsed = JSON.parse(raw) as {
+      active?: boolean
+      expiresAt?: number
+      sessions?: Array<{ sessionID?: string }>
+    }
+    if (!parsed || parsed.active !== true) return new Set()
+    if (typeof parsed.expiresAt !== "number" || parsed.expiresAt <= Date.now()) return new Set()
+    const ids = (parsed.sessions ?? [])
+      .map((entry) => entry?.sessionID)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+    return new Set(ids)
+  } catch {
+    return new Set()
+  }
+}
+
 let logDirReady = false
 
 function log(message: string): void {
@@ -908,12 +941,42 @@ export default Plugin.define({
       }
     }
 
+    /**
+     * Snapshot for companion plugins. Written on every state change, atomically,
+     * so a reader never sees a half-written file.
+     */
+    function writeStatusSnapshot(): void {
+      try {
+        mkdirSync(DATA_DIR, { recursive: true })
+        const payload = {
+          mode: state.mode,
+          pauseCause: state.pauseCause ?? null,
+          pausedWindow: state.pausedWindow ?? null,
+          worstPercentRemaining: state.lastWorstPercentRemaining ?? null,
+          stoppedSessionIDs: (state.stoppedSessions ?? []).map((entry) => entry.sessionID),
+          resumeQueue: state.resumeQueue ?? [],
+          heartbeatAt: state.ownerBeatAt ?? Date.now(),
+          updatedAt: Date.now(),
+        }
+        // Several instances may persist at once; a pid-only suffix collides.
+        const temp = `${STATUS_FILE}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
+        writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, "utf8")
+        renameSync(temp, STATUS_FILE)
+      } catch (error) {
+        log(`status snapshot failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
     async function persist(): Promise<void> {
       // The dispatch map is persisted as well: a plugin re-init wipes memory and
       // the pause logic needs to know which sessions were live.
       state.lastDispatch = [...lastDispatch.entries()]
       await ctx.storage.set(STORAGE_KEY, JSON.parse(JSON.stringify(state)))
       stateCache = undefined
+      // Publish a snapshot for companion plugins (deepseek-failover): they cannot
+      // read our namespaced storage, so the pause state and the stopped session
+      // IDs travel through a shared file instead.
+      writeStatusSnapshot()
     }
 
     // ── shared state helpers ────────────────────────────────────────────────
@@ -1532,11 +1595,17 @@ export default Plugin.define({
       }
       if (state.mode !== "ok") return
       if (state.resumeActive) return
-      const next = state.resumeQueue?.[0]
-      if (!next) return
+      const queue = state.resumeQueue ?? []
+      // A companion plugin (deepseek-failover) may be driving some sessions while
+      // it holds them; prompting those here would double-drive the same session.
+      // Skip them and keep them queued until the companion hands them back.
+      const held = companionSessions()
+      const index = queue.findIndex((sessionID) => !held.has(sessionID))
+      if (index < 0) return
+      const next = queue[index]
       state.resumeActive = next
       state.resumeActiveAt = Date.now()
-      state.resumeQueue = (state.resumeQueue ?? []).filter((sessionID) => sessionID !== next)
+      state.resumeQueue = queue.filter((_, position) => position !== index)
       await persist()
       const text = options.resumeText ?? DEFAULT_RESUME_TEXT
       try {
