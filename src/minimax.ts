@@ -243,10 +243,21 @@ export interface Evaluation {
   nextResetAt: number | undefined
 }
 
-/** The threshold (percent used) that applies to a window. */
+/**
+ * The threshold (percent used) that applies to a window.
+ *
+ * A value of `0` (or anything <= 0) means the window is **not capped**: the
+ * quota may be used up completely and this window never triggers a pause. It is
+ * used for plans where the weekly pool is meant to be spent freely.
+ */
 export function thresholdForWindow(options: EvaluateOptions, window: WindowId): number {
   const configured = options.windowThresholds?.[window]
   return typeof configured === "number" && Number.isFinite(configured) ? configured : options.stopPercentUsed
+}
+
+/** `false` when the window was configured with a threshold of 0 (no cap). */
+export function isThresholdEnabled(threshold: number): boolean {
+  return Number.isFinite(threshold) && threshold > 0
 }
 
 export function evaluateQuota(snapshot: QuotaSnapshot, options: EvaluateOptions): Evaluation {
@@ -275,7 +286,8 @@ export function evaluateQuota(snapshot: QuotaSnapshot, options: EvaluateOptions)
       percentRemaining,
       usedPercent,
       thresholdUsed,
-      breached: usedPercent >= thresholdUsed,
+      // A threshold of 0 means "uncapped": this window never pauses anything.
+      breached: isThresholdEnabled(thresholdUsed) && usedPercent >= thresholdUsed,
       resetsAt: row.resetsAt,
     }
   })

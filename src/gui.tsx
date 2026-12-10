@@ -36,12 +36,15 @@ function windowLabel(window: string | null | undefined): string {
 }
 
 // Colour is per window, never global: a paused watchdog only means ONE window
-// crossed the threshold, so a healthy window must keep its own colour.
+// crossed the threshold, so a healthy window must keep its own colour. A
+// threshold of 0 means the window is uncapped (it may be used up), so it only
+// turns red when it is actually exhausted.
 function barColor(percentRemaining: number | null, stopPercentUsed: number): string {
   if (percentRemaining === null) return "#9ca3af"
   const used = 100 - percentRemaining
-  if (used >= stopPercentUsed || percentRemaining <= 10) return "#ef4444"
-  if (percentRemaining <= 35) return "#f59e0b"
+  const capped = Number.isFinite(stopPercentUsed) && stopPercentUsed > 0
+  if ((capped && used >= stopPercentUsed) || percentRemaining <= 0) return "#ef4444"
+  if (percentRemaining <= 30) return "#f59e0b"
   return "#22c55e"
 }
 
@@ -526,7 +529,9 @@ export default Plugin.define({
                       />
                     </div>
                     <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "3px" }}>
-                      {row.model} · 停止阈值 已用 ≥ {threshold()}% · 重置 {formatTime(row.resetsAt)}
+                      {row.model} ·{" "}
+                      {threshold() > 0 ? `停止阈值 已用 ≥ ${threshold()}%` : "不暂停（额度可用光）"} · 重置{" "}
+                      {formatTime(row.resetsAt)}
                     </div>
                   </div>
                 )
@@ -534,7 +539,13 @@ export default Plugin.define({
               <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "8px" }}>
                 {status()!.mode === "paused" && status()!.nextResetAt !== null
                   ? `预计恢复：${formatTime(status()!.nextResetAt)}${status()!.pausedWindow ? `（${windowLabel(status()!.pausedWindow)}刷新）` : ""}`
-                  : `停止阈值：已用 ≥ ${status()!.stopPercentUsed}%`}
+                  : (() => {
+                      const capped = status()!.windows.filter((row) => (row.thresholdUsed ?? 0) > 0)
+                      if (capped.length === 0) return "停止阈值：不暂停（可用光）"
+                      return `停止阈值：${capped
+                        .map((row) => `${WINDOW_LABELS[row.window] ?? row.window} 已用 ≥ ${row.thresholdUsed}%`)
+                        .join("、")}`
+                    })()}
                 {status()!.stoppedSessions > 0 ? ` · 已停止 ${status()!.stoppedSessions} 个会话` : ""}
               </div>
               {status()!.weeklyWarning ? (

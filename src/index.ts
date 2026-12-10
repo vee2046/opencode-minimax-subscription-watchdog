@@ -99,6 +99,10 @@ export interface WatchdogOptions {
   /**
    * Per-window stop thresholds (percent used). A window without an entry uses
    * `stopPercentUsed`. Example: { "5h": 95, weekly: 90 }.
+   *
+   * A value of `0` disables the window: its quota may be used up completely and
+   * it will never pause anything, e.g. { weekly: 0 } when the weekly pool is
+   * meant to be spent freely.
    */
   windowThresholds?: Partial<Record<WindowId, number>>
   /**
@@ -1999,7 +2003,12 @@ export default Plugin.define({
         `**quota-watchdog 状态**`,
         `- 模式: ${snapshot.mode === "ok" ? "监控中" : snapshot.mode === "paused" ? "已暂停任务（额度到达阈值）" : "已停用 (/watchdog-on 开启)"}`,
         `- 监控: ${endpoint === "cn" ? "MiniMax 国内版" : "MiniMax 国际版"}，integration "${options.integrationID}"`,
-        `- 阈值: 已用 >= ${options.stopPercentUsed}% 时停止任务（windows: ${options.windows.join(", ")}）`,
+        `- 阈值: ${options.windows
+          .map((window) => {
+            const threshold = thresholdFor(window)
+            return `${WINDOW_LABELS[window] ?? window} ${threshold > 0 ? `已用 >= ${threshold}%` : "不暂停（可用光）"}`
+          })
+          .join("，")}`,
         `- 轮询: 每 ${Math.round(options.pollMs / 1000)} 秒`,
       ]
       if (snapshot.lastWorstPercentRemaining !== undefined) {

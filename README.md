@@ -46,7 +46,7 @@
    - 国内版（默认）：`https://api.minimaxi.com/v1/token_plan/remains`
    - 国际版：`https://api.minimax.io/v1/api/openplatform/coding_plan/remains`
 2. **凭据来源**：优先读取 OpenCode 中的 integration 凭据（默认 `minimax-cn`，即你在 OpenCode 登录的 MiniMax 国内版账号）；失败时回退到环境变量 `MINIMAX_API_KEY`。
-3. **触发暂停（逐窗口判定）**：每个监控窗口（5h / 每周）有各自的阈值——默认都取 `stopPercentUsed`（95%），可用 `windowThresholds` 单独覆盖（例如周窗口更保守）。任一窗口的已用百分比达到自己的阈值时：
+3. **触发暂停（逐窗口判定）**：每个监控窗口（5h / 每周）有各自的阈值——默认都取 `stopPercentUsed`（95%），可用 `windowThresholds` 单独覆盖（例如周窗口更保守）。**把某个窗口的阈值设为 `0` 就是取消该窗口的上限**：它的额度可以被用光，永远不会触发暂停（例如 `{"weekly": 0}` 表示周额度随便用，只留 5 小时窗口兜底）。任一窗口的已用百分比达到自己的阈值时：
    - 中断近期活跃会话（最近 10 分钟内有过模型调用的会话）；
    - 进入暂停态，新的 MiniMax 订阅模型请求会被拦截并提示是哪个窗口触发了暂停、预计恢复时间；
    - 周窗口单独达到 `weeklyWarnPercentUsed`（默认 80%）时**只预警不暂停**。
@@ -98,7 +98,7 @@ git clone https://github.com/vee2046/opencode-minimax-subscription-watchdog.git
 | `integrationID` | `"minimax-cn"` | 读取 MiniMax API Key 的 integration 凭据 ID |
 | `endpoint` | `"auto"` | `"cn"` / `"international"` / `"auto"`（按 integrationID 是否含 `cn` 推断） |
 | `stopPercentUsed` | `95` | 任一窗口已用达到该百分比时暂停（未单独配置阈值的窗口用它） |
-| `windowThresholds` | `{}` | **逐窗口阈值覆盖**，例如 `{"weekly": 90}`。未列出的窗口回退到 `stopPercentUsed` |
+| `windowThresholds` | `{}` | **逐窗口阈值覆盖**，例如 `{"weekly": 90}`；设为 `0` 表示该窗口**不设上限、可以把额度用光**（例如 `{"weekly": 0}`）。未列出的窗口回退到 `stopPercentUsed` |
 | `weeklyWarnPercentUsed` | `80` | 周窗口已用达到该百分比时**只预警不暂停**（面板/胶囊显示黄色提示） |
 | `modelPolicy` | M4 / 画图模型周 85% | **模型预算切分**：`{"<providerID>/<modelID>": {"weekly": 85, "5h": 90, "label": "M4"}}`，键支持通配符。达到上限只拦截该模型请求，不全局暂停。传 `{}` 关闭 |
 | `pollMs` | `60000` | 额度轮询间隔（毫秒） |
@@ -160,6 +160,7 @@ git clone https://github.com/vee2046/opencode-minimax-subscription-watchdog.git
 - 默认仅作用于 **MiniMax 订阅模型**（`minimax-cn/*`），不会影响其他 provider / 免费池模型；如需扩大范围请配置 `modelFilter`。
 - **额度不足 ≠ 速率限制**：`2062` 表示 Token Plan 的速率/并发上限，此时额度通常仍有剩余，插件不会暂停任务，只会要求改为串行编排。MiniMax 的额度接口（`token_plan/remains`）只返回 5 小时/每周的剩余比例与重置时间，**不提供并发上限字段**，因此 `maxParallelSubtasks` 是可配置的经验值（默认 `1`，即完全串行），请按自己的套餐调整。
 - **停用会放弃续跑**：`/watchdog-off` 会清空待续跑会话列表；如果只是想让被暂停的任务继续，请用 `/watchdog-on`。
+- **取消某个窗口的上限后靠什么兜底**：把窗口阈值设为 `0`（例如周窗口）就只剩另一个窗口把关；如果被放开的那个真的用光了，请求会被上游以 `429 / 额度不足` 拒绝，插件仍会通过「额度不足兜底」暂停并记录待续跑会话，不会无保护地空转。
 - **模型预算只是切分，不是精确计量**：MiniMax 的 `model_remains` 只返回一个共享池（`general`），拿不到 M4 / 画图模型各自的用量。`modelPolicy` 因此按“总周额度用到某个百分比就停用某些模型”的方式做切分，默认 M4 与画图模型在周窗口用到 85% 时停用，把剩下的留给聊天。按 `modelPolicy` 被拦截的请求**不会**进入全局暂停，也不会被自动恢复；窗口刷新后自然解除。
 - **画图模型可能不在 OpenCode 模型列表里**：`modelPolicy` 的匹配基于模型 ID（`providerID/modelID`），如果画图是通过其它途径调用（不在 OpenCode 的 `minimax-cn` 模型里），这条策略不会生效——它只是为将来该模型注册进 OpenCode 预留的开关。
 
