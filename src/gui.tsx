@@ -29,6 +29,12 @@ import { WatchdogRpc, type WatchdogStatus, type QueueSnapshot, type QueueTask } 
 
 const WINDOW_LABELS: Record<string, string> = { "5h": "5 小时窗口", weekly: "每周窗口" }
 
+/** Human readable window name; empty when the window is unknown. */
+function windowLabel(window: string | null | undefined): string {
+  if (!window) return ""
+  return WINDOW_LABELS[window] ?? window
+}
+
 // Colour is per window, never global: a paused watchdog only means ONE window
 // crossed the threshold, so a healthy window must keep its own colour.
 function barColor(percentRemaining: number | null, stopPercentUsed: number): string {
@@ -497,7 +503,8 @@ export default Plugin.define({
           {status() && status()!.windows.length > 0 ? (
             <div>
               {status()!.windows.map((row) => {
-                const color = () => barColor(row.percentRemaining, status()!.stopPercentUsed)
+                const threshold = () => row.thresholdUsed ?? status()!.stopPercentUsed
+                const color = () => barColor(row.percentRemaining, threshold())
                 const used = () => (row.percentRemaining === null ? null : Math.round(100 - row.percentRemaining))
                 return (
                   <div style={{ margin: "10px 0" }}>
@@ -519,17 +526,34 @@ export default Plugin.define({
                       />
                     </div>
                     <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "3px" }}>
-                      {row.model} · 重置 {formatTime(row.resetsAt)}
+                      {row.model} · 停止阈值 已用 ≥ {threshold()}% · 重置 {formatTime(row.resetsAt)}
                     </div>
                   </div>
                 )
               })}
               <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "8px" }}>
                 {status()!.mode === "paused" && status()!.nextResetAt !== null
-                  ? `预计恢复：${formatTime(status()!.nextResetAt)}`
+                  ? `预计恢复：${formatTime(status()!.nextResetAt)}${status()!.pausedWindow ? `（${windowLabel(status()!.pausedWindow)}刷新）` : ""}`
                   : `停止阈值：已用 ≥ ${status()!.stopPercentUsed}%`}
                 {status()!.stoppedSessions > 0 ? ` · 已停止 ${status()!.stoppedSessions} 个会话` : ""}
               </div>
+              {status()!.weeklyWarning ? (
+                <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px", "line-height": "1.45" }}>
+                  ⚠ 每周额度已用 {status()!.weeklyWarning!.usedPercent}%（预警线 {status()!.weeklyWarning!.thresholdUsed}%），暂不暂停；
+                  {formatTime(status()!.weeklyWarning!.resetsAt)} 刷新。
+                </div>
+              ) : null}
+              {status()!.modelBlocks.length > 0 ? (
+                <div style={{ "font-size": "11px", color: "#ef4444", "margin-top": "6px", "line-height": "1.45" }}>
+                  {status()!.modelBlocks.map((block) => (
+                    <div>
+                      🚫 {block.label} 已达{WINDOW_LABELS[block.window] ?? block.window}预算上限（已用 {block.usedPercent}% / 上限
+                      {block.thresholdUsed}%），该模型请求已拦截，其它模型不受影响。
+                      {block.resetsAt ? `${formatTime(block.resetsAt)} 刷新。` : ""}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               <div style={{ "font-size": "11px", opacity: 0.5, "margin-top": "4px" }}>
                 更新于 {formatTime(status()!.lastCheckMs)}（{status()!.endpoint === "cn" ? "国内版" : "国际版"}）
               </div>
@@ -743,6 +767,7 @@ export default Plugin.define({
         const paused = current.mode === "paused"
         const marker = current.pausedMarker || "⛔"
         const rateLimited = Boolean(current.rateLimit && current.rateLimit.cooldownUntil > now())
+        const modelBlocked = current.modelBlocks.length > 0
         const rows: ComposerPillRow[] = []
         if (rateLimited) {
           rows.push({
@@ -753,6 +778,22 @@ export default Plugin.define({
                 : `⚠ 速率/并发限制（最多 ${current.rateLimit!.parallelLimit} 并行）`,
             detail: `${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤；额度可能仍有剩余`,
             tone: "danger",
+          })
+        }
+        if (modelBlocked) {
+          rows.push({
+            id: "model-blocks",
+            label: `🚫 ${current.modelBlocks.map((block) => block.label).join("、")} 已达预算上限`,
+            detail: `已拦截该模型的请求，其它模型不受影响；${formatReset(current.modelBlocks[0].resetsAt)} 预算重置`,
+            tone: "danger",
+          })
+        }
+        if (current.weeklyWarning) {
+          rows.push({
+            id: "weekly-warning",
+            label: `⚠ 每周额度已用 ${current.weeklyWarning.usedPercent}%`,
+            detail: `预警线 ${current.weeklyWarning.thresholdUsed}%，暂不暂停；${formatReset(current.weeklyWarning.resetsAt)} 重置`,
+            tone: "warning",
           })
         }
         if (hasHeartbeatStatus(current)) {
@@ -790,21 +831,23 @@ export default Plugin.define({
           icon: "sidebar",
           run: () => openPanelFor(input.session),
         })
-        const suffix = stale ? " · ⚠ 心跳停止" : rateLimited ? " · ⚠ 速率限制" : ""
+        const suffix = stale ? " · ⚠ 心跳停止" : modelBlocked ? " · 🚫 模型受限" : rateLimited ? " · ⚠ 速率限制" : ""
         const title = stale
           ? `⚠ 监控心跳已停止（最近 ${heartbeatAgeText(current, now())}），插件可能未在运行，额度监控不再更新。点击查看详情`
-          : rateLimited
-            ? `⚠ MiniMax 速率/并发限制：额度可能仍有剩余。请串行执行，${
-                current.rateLimit!.parallelLimit <= 1
-                  ? "同一时刻只允许 1 个子任务（完全串行）"
-                  : `同一时刻最多 ${current.rateLimit!.parallelLimit} 个并行子任务`
-              }，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
-            : paused
-              ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
-              : "MiniMax 额度（quota-watchdog）——点击查看额度详情"
+          : modelBlocked
+            ? `⚠ ${current.modelBlocks.map((block) => block.label).join("、")} 已达周额度预算上限，该模型的请求已被拦截，其它模型不受影响。点击查看额度详情`
+            : rateLimited
+              ? `⚠ MiniMax 速率/并发限制：额度可能仍有剩余。请串行执行，${
+                  current.rateLimit!.parallelLimit <= 1
+                    ? "同一时刻只允许 1 个子任务（完全串行）"
+                    : `同一时刻最多 ${current.rateLimit!.parallelLimit} 个并行子任务`
+                }，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
+              : paused
+                ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
+                : "MiniMax 额度（quota-watchdog）——点击查看额度详情"
         return {
           label: paused ? `⚡ 剩余 ${remaining}% ${marker}${suffix}` : `⚡ 剩余 ${remaining}%${suffix}`,
-          tone: stale || rateLimited || paused || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success",
+          tone: stale || modelBlocked || rateLimited || paused || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success",
           title,
           rows,
           run: () => openPanelFor(input.session),

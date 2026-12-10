@@ -96,6 +96,55 @@ export interface WatchdogOptions {
    * the threshold. Default 5 (with a 95% threshold: resume at <= 90% used).
    */
   earlyResumeMarginPercent?: number
+  /**
+   * Per-window stop thresholds (percent used). A window without an entry uses
+   * `stopPercentUsed`. Example: { "5h": 95, weekly: 90 }.
+   */
+  windowThresholds?: Partial<Record<WindowId, number>>
+  /**
+   * Weekly usage (percent used) that only raises a warning; the watchdog never
+   * pauses because of it. Default 80.
+   */
+  weeklyWarnPercentUsed?: number
+  /**
+   * Per-model budget caps (percent used), keyed by a wildcard pattern that is
+   * matched exactly like `modelFilter` (providerID / providerID/modelID /
+   * modelID). Each entry holds one cap per window, e.g.
+   * `{ "minimax-cn/MiniMax-M4": { weekly: 85 } }`.
+   *
+   * MiniMax reports a single shared quota pool, so this is a *budget split*,
+   * not per-model accounting: when a model's cap is reached, requests for THAT
+   * model are blocked while every other model keeps running. Default: M4 and
+   * image models get a weekly cap of 85, the rest of the pool stays free.
+   * Set `modelPolicy: {}` to switch the feature off.
+   */
+  modelPolicy?: Record<string, ModelPolicyEntry>
+}
+
+/** Budget caps for one model pattern, keyed by window (percent used). */
+export interface ModelPolicyEntry {
+  weekly?: number
+  "5h"?: number
+  /** Display name in the panel and in the block message. Defaults to the pattern. */
+  label?: string
+}
+
+/** A model whose budget cap is currently reached, so its requests are blocked. */
+export interface ModelBlock {
+  /** The policy pattern that matched. */
+  pattern: string
+  /** Display name of the blocked model. */
+  label: string
+  /** The window the cap belongs to. */
+  window: WindowId
+  /** Current usage of that window (percent used). */
+  usedPercent: number
+  /** The cap that was reached (percent used). */
+  thresholdUsed: number
+  /** When the window resets (epoch ms). */
+  resetsAt: number | undefined
+  /** When the block was detected (epoch ms). */
+  at: number
 }
 
 interface WatchdogState {
@@ -155,6 +204,16 @@ interface WatchdogState {
    * percentage caught up. The pause message must reflect the real cause.
    */
   pauseCause?: "threshold" | "quota-error"
+  /**
+   * Which window crossed its threshold and caused the pause. The pause message
+   * and the early-resume check work on that window, not on the worst one.
+   */
+  pausedWindow?: WindowId
+  /**
+   * Models whose budget cap is currently reached. Their requests are blocked
+   * while the other models keep running.
+   */
+  modelBlocks?: ModelBlock[]
 }
 
 /**
@@ -194,6 +253,9 @@ const LEASE_VERSION = 2
 const STATE_CACHE_MS = 1_500
 const DEFAULT_RESUME_TEXT =
   "[quota-watchdog] MiniMax 额度窗口已刷新，额度已恢复。请从中断处继续完成刚才被暂停的任务。"
+
+/** Human readable names of the quota windows. */
+const WINDOW_LABELS: Record<string, string> = { "5h": "5 小时窗口", weekly: "每周窗口" }
 
 const LOG = "[quota-watchdog]"
 
@@ -543,8 +605,8 @@ function extractCommandText(text: string | undefined, name: string): string {
 export default Plugin.define({
   id: "quota-watchdog",
   async setup(ctx) {
-    const options: Required<Omit<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter">> &
-      Pick<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter"> = {
+    const options: Required<Omit<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy">> &
+      Pick<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy"> = {
       integrationID: "minimax-cn",
       endpoint: "auto",
       stopPercentUsed: 95,
@@ -565,6 +627,7 @@ export default Plugin.define({
       maxParallelSubtasks: 1,
       earlyResumeMarginPercent: 5,
       rateLimitCooldownMs: 30_000,
+      weeklyWarnPercentUsed: 80,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
     }
@@ -572,6 +635,21 @@ export default Plugin.define({
       Array.isArray(options.modelFilter) && options.modelFilter.length > 0
         ? options.modelFilter
         : [`${options.integrationID}/*`]
+    /** Per-window stop thresholds (percent used); missing windows use stopPercentUsed. */
+    const windowThresholds: Partial<Record<WindowId, number>> =
+      options.windowThresholds && typeof options.windowThresholds === "object" ? options.windowThresholds : {}
+    /**
+     * Per-model budget caps. MiniMax has one shared quota pool, so this is a
+     * budget split: the heavy models stop first and the cheap ones keep the
+     * remaining weekly quota alive. An explicit empty object disables it.
+     */
+    const modelPolicy: Record<string, ModelPolicyEntry> =
+      options.modelPolicy === undefined
+        ? {
+            [`${options.integrationID}/MiniMax-M4`]: { weekly: 85, label: "M4" },
+            [`${options.integrationID}/*image*`]: { weekly: 85, label: "画图模型" },
+          }
+        : options.modelPolicy
 
     /** Case-insensitive wildcard match against providerID and providerID/modelID. */
     function matchesModelFilter(model: { providerID?: string; id?: string } | undefined): boolean {
@@ -586,6 +664,71 @@ export default Plugin.define({
         )
         return candidates.some((candidate) => regex.test(candidate))
       })
+    }
+
+    /**
+     * Match a model against one policy pattern (same syntax as modelFilter).
+     * Unlike matchesModelFilter this fails open: a model without a ref simply
+     * does not match a budget pattern.
+     */
+    function matchesPattern(
+      model: { providerID?: string; id?: string } | undefined,
+      pattern: string,
+    ): boolean {
+      if (!model || typeof model.providerID !== "string" || typeof model.id !== "string") return false
+      const candidates = [model.providerID, `${model.providerID}/${model.id}`, model.id]
+      const regex = new RegExp(
+        pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*"),
+        "i",
+      )
+      return candidates.some((candidate) => regex.test(candidate))
+    }
+
+    /** The stop threshold (percent used) that applies to a window. */
+    function thresholdFor(window: WindowId): number {
+      const configured = windowThresholds[window]
+      return typeof configured === "number" && Number.isFinite(configured) ? configured : options.stopPercentUsed
+    }
+
+    /** Weekly usage (percent used) that raises a warning without pausing. */
+    function weeklyWarnThreshold(): number {
+      const configured = options.weeklyWarnPercentUsed
+      return typeof configured === "number" && Number.isFinite(configured) ? configured : 80
+    }
+
+    /**
+     * Which models have used up their share of the shared quota pool. The
+     * MiniMax remains API only reports the merged percentage, so this is a
+     * budget split: the heavy models stop first and the rest keep running.
+     */
+    function evaluateModelBlocks(evaluation: Evaluation): ModelBlock[] {
+      const blocks: ModelBlock[] = []
+      for (const [pattern, policy] of Object.entries(modelPolicy)) {
+        if (!policy || typeof policy !== "object") continue
+        for (const window of options.windows) {
+          const cap = policy[window]
+          if (typeof cap !== "number" || !Number.isFinite(cap)) continue
+          const windowState = evaluation.windowStates.find((item) => item.window === window)
+          if (!windowState) continue
+          if (windowState.usedPercent < cap) continue
+          blocks.push({
+            pattern,
+            label: policy.label ?? pattern,
+            window,
+            usedPercent: windowState.usedPercent,
+            thresholdUsed: cap,
+            resetsAt: windowState.resetsAt,
+            at: Date.now(),
+          })
+        }
+      }
+      return blocks
+    }
+
+    /** The block message shown to the session whose model hit its budget cap. */
+    function modelBlockMessage(block: ModelBlock): string {
+      const windowName = WINDOW_LABELS[block.window] ?? block.window
+      return `${LOG} ${block.label} 已达${windowName}预算上限（已用 ${block.usedPercent}%，上限 ${block.thresholdUsed}%）。MiniMax 的${windowName}额度由所有模型共享，插件按模型做了预算切分，因此只拦截该模型的请求，其它模型不受影响。请改用其它模型继续当前任务，或等待 ${formatWhen(block.resetsAt)} ${windowName}刷新后再重试该步骤。`
     }
     const endpoint: EndpointId =
       options.endpoint === "cn" || options.endpoint === "international"
@@ -675,6 +818,22 @@ export default Plugin.define({
         percentRemaining: row.percentRemaining ?? null,
         usedPercent: row.percentRemaining !== undefined ? Math.round(100 - row.percentRemaining) : null,
         resetsAt: row.resetsAt ?? null,
+        thresholdUsed: thresholdFor(row.window),
+      }))
+    }
+
+    /**
+     * Persisted windows can predate per-window thresholds (older versions stored
+     * rows without `thresholdUsed`). Never let a stale row break the RPC schema:
+     * fall back to the configured threshold for that window.
+     */
+    function normalizeWindows(rows: WatchdogStatus["windows"] | undefined): WatchdogStatus["windows"] {
+      return (rows ?? windowsPayload()).map((row) => ({
+        ...row,
+        thresholdUsed:
+          typeof row.thresholdUsed === "number" && Number.isFinite(row.thresholdUsed)
+            ? row.thresholdUsed
+            : thresholdFor(row.window as WindowId),
       }))
     }
 
@@ -686,12 +845,35 @@ export default Plugin.define({
     function buildStatus(fresh?: WatchdogState): WatchdogStatus {
       const snapshot = fresh && typeof fresh.mode === "string" ? fresh : state
       const rl = snapshot.rateLimit
+      const windows = normalizeWindows(snapshot.lastWindows)
+      // The weekly warning is derived from the persisted window snapshot, so a
+      // dormant instance answers with the same numbers as the owner.
+      const weeklyRow = (snapshot.lastWindows ?? []).find((row) => row.window === "weekly")
+      const warnAt = weeklyWarnThreshold()
+      const weeklyWarning =
+        weeklyRow && typeof weeklyRow.usedPercent === "number" && weeklyRow.usedPercent >= warnAt
+          ? {
+              usedPercent: weeklyRow.usedPercent,
+              thresholdUsed: warnAt,
+              resetsAt: weeklyRow.resetsAt ?? null,
+            }
+          : null
+      // A pause recorded by an older version has no `pausedWindow`. Derive it
+      // from the window that is actually over its threshold so the GUI can still
+      // name it instead of showing a bare pause.
+      const pausedWindow =
+        snapshot.pausedWindow ??
+        (snapshot.mode === "paused"
+          ? (windows.find(
+              (row) => typeof row.usedPercent === "number" && row.usedPercent >= row.thresholdUsed,
+            )?.window as WindowId | undefined)
+          : undefined)
       return {
         mode: snapshot.mode,
         endpoint,
         integrationID: options.integrationID,
         stopPercentUsed: options.stopPercentUsed,
-        windows: snapshot.lastWindows ?? windowsPayload(),
+        windows,
         worstPercentRemaining: snapshot.lastWorstPercentRemaining ?? null,
         nextResetAt: snapshot.recheckAt ?? null,
         stoppedSessions: Array.isArray(snapshot.stoppedSessions) ? snapshot.stoppedSessions.length : 0,
@@ -701,6 +883,11 @@ export default Plugin.define({
         heartbeatStaleAfterMs: LEASE_MS,
         pausedMarker: options.pausedMarker,
         pauseCause: snapshot.pauseCause ?? null,
+        pausedWindow: pausedWindow ?? null,
+        modelBlocks: Array.isArray(snapshot.modelBlocks)
+          ? snapshot.modelBlocks.map((item) => ({ ...item, resetsAt: item.resetsAt ?? null }))
+          : [],
+        weeklyWarning,
         rateLimit: rl
           ? {
               at: rl.at,
@@ -1187,17 +1374,27 @@ export default Plugin.define({
       // the evaluation and the last known window reset instead of printing
       // "未知".
       const reset = evaluation.nextResetAt ?? state.recheckAt ?? nextWindowResetAt(Date.now())
-      const used = evaluation.usedPercent
       const effectiveCause = cause ?? state.pauseCause ?? "threshold"
+      // Name the window that actually crossed its threshold: the 5h window and
+      // the weekly window can have different limits and different reset times.
+      const windowState = evaluation.breachedWindow
+        ? evaluation.windowStates?.find((item) => item.window === evaluation.breachedWindow)
+        : undefined
+      const windowName = evaluation.breachedWindow
+        ? (WINDOW_LABELS[evaluation.breachedWindow] ?? evaluation.breachedWindow)
+        : undefined
+      const used = evaluation.usedPercent
       const quotaPart =
         effectiveCause === "quota-error"
           ? // The percentage threshold was not reached; the upstream itself
             // rejected the request. Printing "已用 54%（阈值 95%）" would look
             // self-contradictory and hide the real cause.
             "MiniMax 返回额度不足错误（上游已拒绝请求），已自动停止所有任务以避免继续消耗额度"
-          : typeof used === "number"
-            ? `MiniMax 额度已用 ${used}%（阈值 ${options.stopPercentUsed}%）`
-            : `MiniMax 额度已达阈值 ${options.stopPercentUsed}%`
+          : windowState
+            ? `MiniMax ${windowName}额度已用 ${windowState.usedPercent}%（阈值 ${windowState.thresholdUsed}%）`
+            : typeof used === "number"
+              ? `MiniMax 额度已用 ${used}%（阈值 ${options.stopPercentUsed}%）`
+              : `MiniMax 额度已达阈值 ${options.stopPercentUsed}%`
       return `${quotaPart}，已自动停止所有任务。预计 ${formatWhen(reset)} 额度窗口刷新后自动恢复（额度若提前恢复，例如升级套餐，也会立即自动继续）；如需立即恢复请执行 /watchdog-on（会先复查额度再续跑被停止的会话）。/watchdog-off 是彻底停用监控并放弃续跑，不要用它来恢复。`
     }
 
@@ -1252,6 +1449,15 @@ export default Plugin.define({
       // quota-error pause must be excluded.
       if (state.pauseCause === "quota-error") return false
       if (evaluation.status !== "ok") return false
+      // Judge the window that caused the pause: its own threshold is what
+      // matters, and the other window may still be (nearly) exhausted.
+      const pausedWindow = state.pausedWindow
+      const pausedState = pausedWindow
+        ? evaluation.windowStates?.find((item) => item.window === pausedWindow)
+        : undefined
+      if (pausedState) {
+        return pausedState.usedPercent <= pausedState.thresholdUsed - earlyResumeMargin()
+      }
       const used = evaluation.usedPercent
       if (typeof used !== "number") return false
       return used <= options.stopPercentUsed - earlyResumeMargin()
@@ -1262,6 +1468,9 @@ export default Plugin.define({
       state.mode = "paused"
       state.pausedAt = now
       state.pauseCause = cause
+      // Which window crossed its threshold: the pause message and the early
+      // resume check work on that window, not on the worst one.
+      state.pausedWindow = evaluation.breachedWindow
       // A quota error may arrive before the first poll, so there is no
       // nextResetAt; use the last known window reset rather than re-checking
       // every minute against an already exhausted window.
@@ -1369,6 +1578,7 @@ export default Plugin.define({
       state.pausedAt = undefined
       state.recheckAt = undefined
       state.pauseCause = undefined
+      state.pausedWindow = undefined
       state.stoppedSessions = []
       state.resumeQueue = ids
       state.resumeActive = undefined
@@ -1411,6 +1621,8 @@ export default Plugin.define({
             usedPercent: state.lastWorstPercentRemaining !== undefined ? 100 - state.lastWorstPercentRemaining : options.stopPercentUsed,
             worstPercentRemaining: state.lastWorstPercentRemaining,
             rows: [],
+            windowStates: [],
+            breachedWindow: undefined,
             nextResetAt: state.recheckAt,
           },
           // The upstream returned a quota error while the percentage was still
@@ -1432,12 +1644,17 @@ export default Plugin.define({
         evaluation = evaluateQuota(snapshot, {
           windows: options.windows,
           stopPercentUsed: options.stopPercentUsed,
+          windowThresholds,
           nowMs: Date.now(),
         })
         state.lastCheckMs = Date.now()
         state.lastError = undefined
         state.lastWorstPercentRemaining = evaluation.worstPercentRemaining
         lastEvaluation = evaluation
+        // Which models have used up their share of the shared pool. The blocks
+        // are recomputed on every poll, so a lifted budget frees the model
+        // again without any manual action.
+        state.modelBlocks = evaluateModelBlocks(evaluation)
         // Persist the window snapshot so any instance can answer the status RPC
         // with the same numbers (a stale in-memory copy is what made the panel
         // flicker between 0% and 10%).
@@ -1557,6 +1774,10 @@ export default Plugin.define({
               // takeover must carry it over; dropping it silently turns every
               // pause into "unknown cause".
               state.pauseCause = current.pauseCause
+              // The paused window decides which threshold the early-resume check
+              // uses and which reset time the pause message shows.
+              state.pausedWindow = current.pausedWindow
+              state.modelBlocks = Array.isArray(current.modelBlocks) ? current.modelBlocks : []
               state.stoppedSessions = Array.isArray(current.stoppedSessions) ? current.stoppedSessions : []
               state.resumeQueue = Array.isArray(current.resumeQueue) ? current.resumeQueue : []
               state.lastWorstPercentRemaining = current.lastWorstPercentRemaining
@@ -1619,6 +1840,10 @@ export default Plugin.define({
               await recordStopped(event.sessionID)
               void recordEvent("blocked", event.sessionID, "额度暂停中，拦截了新的模型请求")
               const worst = fresh.lastWorstPercentRemaining
+              const pausedWindow = fresh.pausedWindow
+              const pausedRow = pausedWindow
+                ? (fresh.lastWindows ?? []).find((row) => row.window === pausedWindow)
+                : undefined
               throw new Error(
                 `[quota-watchdog] ${pauseReasonMessage(
                   {
@@ -1626,6 +1851,20 @@ export default Plugin.define({
                     usedPercent: worst !== undefined ? 100 - worst : options.stopPercentUsed,
                     worstPercentRemaining: worst,
                     rows: [],
+                    windowStates: pausedRow
+                      ? [
+                          {
+                            window: pausedRow.window as WindowId,
+                            model: pausedRow.model,
+                            percentRemaining: pausedRow.percentRemaining ?? 0,
+                            usedPercent: pausedRow.usedPercent ?? 0,
+                            thresholdUsed: thresholdFor(pausedRow.window as WindowId),
+                            breached: true,
+                            resetsAt: pausedRow.resetsAt ?? undefined,
+                          },
+                        ]
+                      : [],
+                    breachedWindow: pausedWindow,
                     nextResetAt: fresh.recheckAt,
                   },
                   // Read the cause from storage: this hook may be served by a
@@ -1633,6 +1872,19 @@ export default Plugin.define({
                   fresh.pauseCause,
                 )}`,
               )
+            }
+            // Model-scoped budget: the weekly quota is shared by all models, so
+            // the plugin splits it. A model that used up its share is blocked
+            // on its own — the other models keep running and the watchdog does
+            // NOT go into the global paused mode (that would stop everything).
+            const block = (fresh?.modelBlocks ?? []).find((item) => matchesPattern(event.model, item.pattern))
+            if (block) {
+              void recordEvent(
+                "blocked",
+                event.sessionID,
+                `${block.label} 达到${WINDOW_LABELS[block.window] ?? block.window}预算上限（已用 ${block.usedPercent}% / 上限 ${block.thresholdUsed}%），已拦截该模型的请求`,
+              )
+              throw new Error(modelBlockMessage(block))
             }
           }
           // Busy tracking is model agnostic: a session that is producing model
@@ -1666,6 +1918,19 @@ export default Plugin.define({
           event.decision = { retry: false }
           const sessionID = event.sessionID
           const message = event.error?.message ?? "unknown error"
+
+          // A model that used up its budget share cannot do better by
+          // retrying: the shared pool is the reason, not a transient failure.
+          const block = (fresh?.modelBlocks ?? []).find((item) => matchesPattern(event.model, item.pattern))
+          if (block) {
+            log(`model ${block.label} is blocked by its budget cap (${block.usedPercent}% >= ${block.thresholdUsed}%)`)
+            void recordEvent(
+              "blocked",
+              sessionID,
+              `${block.label} 达到${WINDOW_LABELS[block.window] ?? block.window}预算上限，已停止重试`,
+            )
+            throw new Error(modelBlockMessage(block))
+          }
 
           if (kind === "rate_limit") {
             // The advised parallelism tightens while a previous rate limit is
@@ -1705,6 +1970,7 @@ export default Plugin.define({
             // The percentage threshold was not reached: the upstream itself
             // rejected the request. Say so instead of claiming the quota ran out.
             state.pauseCause = "quota-error"
+            state.pausedWindow = undefined
             await persist()
             announce()
           } else {
@@ -1745,9 +2011,19 @@ export default Plugin.define({
         lines.push(
           snapshot.pauseCause === "quota-error"
             ? "- 暂停原因: 上游返回额度不足错误（用量百分比未达阈值，额度接口可能滞后）"
-            : "- 暂停原因: 额度用量达到阈值",
+            : snapshot.pausedWindow
+              ? `- 暂停原因: ${WINDOW_LABELS[snapshot.pausedWindow] ?? snapshot.pausedWindow}用量达到阈值`
+              : "- 暂停原因: 额度用量达到阈值",
         )
         lines.push("- 立即恢复: 执行 /watchdog-on（会先复查额度再续跑被停止的会话）")
+      }
+      const blocks = Array.isArray(snapshot.modelBlocks) ? snapshot.modelBlocks : []
+      if (blocks.length > 0) {
+        for (const block of blocks) {
+          lines.push(
+            `- 模型预算受限: ${block.label} 已用 ${block.usedPercent}%（上限 ${block.thresholdUsed}%，${WINDOW_LABELS[block.window] ?? block.window}），该模型请求已拦截，其它模型不受影响`,
+          )
+        }
       }
       if (snapshot.lastError) lines.push(`- 最近错误: ${snapshot.lastError}`)
       return lines.join("\n")

@@ -26,8 +26,10 @@ const statusSchema = {
           percentRemaining: { type: ["number", "null"] },
           usedPercent: { type: ["number", "null"] },
           resetsAt: { type: ["number", "null"] },
+          /** The stop threshold (percent used) that applies to this window. */
+          thresholdUsed: { type: "number" },
         },
-        required: ["window", "model", "percentRemaining", "usedPercent", "resetsAt"],
+        required: ["window", "model", "percentRemaining", "usedPercent", "resetsAt", "thresholdUsed"],
         additionalProperties: false,
       },
     },
@@ -43,6 +45,37 @@ const statusSchema = {
     pausedMarker: { type: "string" },
     /** Why the watchdog paused: "threshold" | "quota-error" | null. */
     pauseCause: { type: ["string", "null"], enum: ["threshold", "quota-error", null] },
+    /** Which quota window crossed its threshold and caused the pause. */
+    pausedWindow: { type: ["string", "null"] },
+    /** Models that used up their share of the shared quota pool. */
+    modelBlocks: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          pattern: { type: "string" },
+          label: { type: "string" },
+          window: { type: "string" },
+          usedPercent: { type: "number" },
+          thresholdUsed: { type: "number" },
+          resetsAt: { type: ["number", "null"] },
+          at: { type: "number" },
+        },
+        required: ["pattern", "label", "window", "usedPercent", "thresholdUsed", "resetsAt", "at"],
+        additionalProperties: false,
+      },
+    },
+    /** Weekly usage close to the limit: a warning, never a pause. */
+    weeklyWarning: {
+      type: ["object", "null"],
+      properties: {
+        usedPercent: { type: "number" },
+        thresholdUsed: { type: "number" },
+        resetsAt: { type: ["number", "null"] },
+      },
+      required: ["usedPercent", "thresholdUsed", "resetsAt"],
+      additionalProperties: false,
+    },
     /** Last rate/concurrency limit; null when no recent rate limit applies. */
     rateLimit: {
       type: ["object", "null"],
@@ -74,6 +107,9 @@ const statusSchema = {
     "heartbeatStaleAfterMs",
     "pausedMarker",
     "pauseCause",
+    "pausedWindow",
+    "modelBlocks",
+    "weeklyWarning",
     "rateLimit",
     "executionHint",
   ],
@@ -260,6 +296,8 @@ export type WatchdogStatus = {
     percentRemaining: number | null
     usedPercent: number | null
     resetsAt: number | null
+    /** The stop threshold (percent used) that applies to this window. */
+    thresholdUsed: number
   }[]
   worstPercentRemaining: number | null
   nextResetAt: number | null
@@ -274,6 +312,24 @@ export type WatchdogStatus = {
   pausedMarker: string
   /** Why the watchdog paused: "threshold" | "quota-error" | null. */
   pauseCause: "threshold" | "quota-error" | null
+  /** Which quota window crossed its threshold and caused the pause. */
+  pausedWindow: string | null
+  /** Models that used up their share of the shared quota pool. */
+  modelBlocks: {
+    pattern: string
+    label: string
+    window: string
+    usedPercent: number
+    thresholdUsed: number
+    resetsAt: number | null
+    at: number
+  }[]
+  /** Weekly usage close to the limit: a warning, never a pause. */
+  weeklyWarning: {
+    usedPercent: number
+    thresholdUsed: number
+    resetsAt: number | null
+  } | null
   /** Last rate/concurrency limit event. */
   rateLimit: {
     at: number

@@ -205,7 +205,25 @@ export interface EvaluateOptions {
   windows: WindowId[]
   /** Stop when used percent reaches this value (95 => stop at 5% remaining). */
   stopPercentUsed: number
+  /**
+   * Per-window override of the stop threshold (percent used). A window without
+   * an entry uses `stopPercentUsed`. Example: { weekly: 90 }.
+   */
+  windowThresholds?: Partial<Record<WindowId, number>>
   nowMs?: number
+}
+
+/** One evaluated window: how much of it is used and whether it crossed its threshold. */
+export interface WindowState {
+  window: WindowId
+  model: string
+  percentRemaining: number
+  usedPercent: number
+  /** Threshold (percent used) that applies to this window. */
+  thresholdUsed: number
+  /** True when the window reached its threshold. */
+  breached: boolean
+  resetsAt: number | undefined
 }
 
 export interface Evaluation {
@@ -214,34 +232,72 @@ export interface Evaluation {
   worstPercentRemaining: number | undefined
   usedPercent: number | undefined
   rows: QuotaRow[]
+  /** Per-window evaluation, including the threshold that applies to it. */
+  windowStates: WindowState[]
+  /** The window that crossed its threshold — the one that caused the pause. */
+  breachedWindow: WindowId | undefined
   /**
-   * Earliest future reset among rows that are below the threshold. While paused,
-   * re-check no earlier than this.
+   * Earliest future reset among the rows that are over their threshold. While
+   * paused, re-check no earlier than this.
    */
   nextResetAt: number | undefined
 }
 
+/** The threshold (percent used) that applies to a window. */
+export function thresholdForWindow(options: EvaluateOptions, window: WindowId): number {
+  const configured = options.windowThresholds?.[window]
+  return typeof configured === "number" && Number.isFinite(configured) ? configured : options.stopPercentUsed
+}
+
 export function evaluateQuota(snapshot: QuotaSnapshot, options: EvaluateOptions): Evaluation {
   const nowMs = options.nowMs ?? Date.now()
-  const thresholdRemaining = 100 - options.stopPercentUsed
   const rows = snapshot.rows.filter(
     (row) => options.windows.includes(row.window) && typeof row.percentRemaining === "number",
   )
   if (rows.length === 0) {
-    return { status: "unknown", worstPercentRemaining: undefined, usedPercent: undefined, rows: snapshot.rows, nextResetAt: undefined }
+    return {
+      status: "unknown",
+      worstPercentRemaining: undefined,
+      usedPercent: undefined,
+      rows: snapshot.rows,
+      windowStates: [],
+      breachedWindow: undefined,
+      nextResetAt: undefined,
+    }
   }
-  const worst = Math.min(...rows.map((row) => row.percentRemaining as number))
+  const windowStates: WindowState[] = rows.map((row) => {
+    const percentRemaining = row.percentRemaining as number
+    const usedPercent = 100 - percentRemaining
+    const thresholdUsed = thresholdForWindow(options, row.window)
+    return {
+      window: row.window,
+      model: row.model,
+      percentRemaining,
+      usedPercent,
+      thresholdUsed,
+      breached: usedPercent >= thresholdUsed,
+      resetsAt: row.resetsAt,
+    }
+  })
+  const worst = Math.min(...windowStates.map((item) => item.percentRemaining))
   const used = 100 - worst
-  const shouldStop = used >= options.stopPercentUsed
-  const belowThreshold = rows.filter((row) => (row.percentRemaining as number) <= thresholdRemaining)
-  const futureResets = belowThreshold
-    .map((row) => row.resetsAt)
+  const breached = windowStates.filter((item) => item.breached)
+  // The window that caused the pause is the one that is furthest past its own
+  // threshold; when several are over it, the fullest one is the real problem.
+  const breachedWindow =
+    breached.length > 0
+      ? breached.reduce((worstState, current) => (current.usedPercent > worstState.usedPercent ? current : worstState)).window
+      : undefined
+  const futureResets = breached
+    .map((item) => item.resetsAt)
     .filter((t): t is number => typeof t === "number" && t > nowMs)
   return {
-    status: shouldStop ? "exhausted" : "ok",
+    status: breached.length > 0 ? "exhausted" : "ok",
     worstPercentRemaining: worst,
     usedPercent: used,
     rows,
+    windowStates,
+    breachedWindow,
     nextResetAt: futureResets.length > 0 ? Math.min(...futureResets) : undefined,
   }
 }
