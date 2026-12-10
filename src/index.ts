@@ -88,6 +88,14 @@ export interface WatchdogOptions {
   maxParallelSubtasks?: number
   /** Cooldown after a rate-limit (2062/429 rate limit) error before retrying (ms). Default 30000. */
   rateLimitCooldownMs?: number
+  /**
+   * How many percentage points the usage must fall below the threshold before a
+   * pause is lifted ahead of the scheduled re-check. A plan upgrade or a manual
+   * reset restores the quota without waiting for the window to reset, so the
+   * watchdog must pick that up; the margin keeps it from resuming on noise near
+   * the threshold. Default 5 (with a 95% threshold: resume at <= 90% used).
+   */
+  earlyResumeMarginPercent?: number
 }
 
 interface WatchdogState {
@@ -555,6 +563,7 @@ export default Plugin.define({
       idleStart: "22:00",
       idleEnd: "05:00",
       maxParallelSubtasks: 1,
+      earlyResumeMarginPercent: 5,
       rateLimitCooldownMs: 30_000,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
@@ -1189,7 +1198,7 @@ export default Plugin.define({
           : typeof used === "number"
             ? `MiniMax 额度已用 ${used}%（阈值 ${options.stopPercentUsed}%）`
             : `MiniMax 额度已达阈值 ${options.stopPercentUsed}%`
-      return `${quotaPart}，已自动停止所有任务。预计 ${formatWhen(reset)} 额度窗口刷新后自动恢复；如需立即恢复请执行 /watchdog-on（会先复查额度再续跑被停止的会话）。/watchdog-off 是彻底停用监控并放弃续跑，不要用它来恢复。`
+      return `${quotaPart}，已自动停止所有任务。预计 ${formatWhen(reset)} 额度窗口刷新后自动恢复（额度若提前恢复，例如升级套餐，也会立即自动继续）；如需立即恢复请执行 /watchdog-on（会先复查额度再续跑被停止的会话）。/watchdog-off 是彻底停用监控并放弃续跑，不要用它来恢复。`
     }
 
     /**
@@ -1219,6 +1228,33 @@ export default Plugin.define({
         .map((window) => window.resetsAt)
         .filter((value): value is number => typeof value === "number" && value > now)
       return resets.length > 0 ? Math.min(...resets) : undefined
+    }
+
+    /** Margin (in percentage points) required to lift a pause before its re-check. */
+    function earlyResumeMargin(): number {
+      const configured = options.earlyResumeMarginPercent
+      return typeof configured === "number" && Number.isFinite(configured) ? Math.max(0, configured) : 5
+    }
+
+    /**
+     * True when a fresh poll proves the quota really came back, so waiting for
+     * the scheduled re-check would waste time. Upgrading the plan (or having
+     * MiniMax reset the window) restores the quota mid-window; the stored
+     * recheckAt still points at the old, now irrelevant reset time.
+     *
+     * Only a threshold pause qualifies. A "quota-error" pause happened because
+     * the upstream rejected a request while the percentage still looked healthy,
+     * so trusting that same percentage again would just flap between the two.
+     */
+    function recoveredEarly(evaluation: Evaluation): boolean {
+      // A missing cause is a threshold pause from an older state layout (or a
+      // takeover that predates the field being copied); only an explicit
+      // quota-error pause must be excluded.
+      if (state.pauseCause === "quota-error") return false
+      if (evaluation.status !== "ok") return false
+      const used = evaluation.usedPercent
+      if (typeof used !== "number") return false
+      return used <= options.stopPercentUsed - earlyResumeMargin()
     }
 
     async function pause(evaluation: Evaluation, cause: "threshold" | "quota-error" = "threshold"): Promise<void> {
@@ -1431,7 +1467,12 @@ export default Plugin.define({
       announce()
       if (state.mode === "paused") {
         const recheck = state.recheckAt ?? 0
-        if (now < recheck) return
+        // A plan upgrade (or a manual reset) can restore the quota long before
+        // the scheduled window reset. Polling already sees the new numbers, so
+        // resume as soon as the usage drop is unambiguous instead of idling for
+        // hours until recheckAt.
+        const early = now < recheck && recoveredEarly(evaluation)
+        if (now < recheck && !early) return
         if (evaluation.status === "exhausted") {
           // Still below threshold: wait for the next window reset (e.g. weekly).
           state.recheckAt = evaluation.nextResetAt ?? now + Math.max(options.pollMs, 15_000)
@@ -1439,6 +1480,11 @@ export default Plugin.define({
           announce()
           log(`still exhausted after reset; next re-check ${formatWhen(state.recheckAt)}`)
           return
+        }
+        if (early) {
+          log(
+            `quota recovered before the scheduled re-check (${formatWhen(recheck)}): ${evaluation.usedPercent}% used, resuming now`,
+          )
         }
         await resume()
       }
@@ -1507,11 +1553,19 @@ export default Plugin.define({
               state.mode = current.mode
               state.pausedAt = current.pausedAt
               state.recheckAt = current.recheckAt
+              // pauseCause decides whether a pause may be lifted early, so a
+              // takeover must carry it over; dropping it silently turns every
+              // pause into "unknown cause".
+              state.pauseCause = current.pauseCause
               state.stoppedSessions = Array.isArray(current.stoppedSessions) ? current.stoppedSessions : []
               state.resumeQueue = Array.isArray(current.resumeQueue) ? current.resumeQueue : []
               state.lastWorstPercentRemaining = current.lastWorstPercentRemaining
               state.lastCheckMs = current.lastCheckMs
               state.lastError = current.lastError
+              state.lastWindows = Array.isArray(current.lastWindows) ? current.lastWindows : state.lastWindows
+              state.pendingResume = current.pendingResume ?? false
+              // Never replay a manual on/off that the previous owner already applied.
+              state.lastControlID = current.lastControlID
             }
             state.owner = instanceID
             state.ownerBeatAt = Date.now()
