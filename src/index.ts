@@ -123,6 +123,19 @@ export interface WatchdogOptions {
    * Set `modelPolicy: {}` to switch the feature off.
    */
   modelPolicy?: Record<string, ModelPolicyEntry>
+  /**
+   * Companion plugin (DeepSeek off-peak failover). When it takes a stopped
+   * session over, this watchdog must not prompt that session again — the two
+   * would drive it at the same time. `enabled: false` turns the coordination
+   * off (the companion then never takes over either), `autoInstall` only tries
+   * to add the plugin to the config, which needs a restart to take effect.
+   */
+  companion?: {
+    enabled?: boolean
+    autoInstall?: boolean
+    package?: string
+    pluginID?: string
+  }
 }
 
 /** Budget caps for one model pattern, keyed by window (percent used). */
@@ -281,6 +294,10 @@ const REPORT_FILE = join(DATA_DIR, "quota-watchdog-report.html")
 // resume chain never prompts a session that is already running elsewhere.
 const STATUS_FILE = join(DATA_DIR, "quota-watchdog-status.json")
 const HANDOVER_FILE = join(DATA_DIR, "deepseek-handover.json")
+const CONFIG_CANDIDATES = [
+  join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "opencode.jsonc"),
+  join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "opencode.json"),
+]
 
 /**
  * Sessions currently owned by the companion plugin. An expired lease means the
@@ -304,6 +321,51 @@ function companionSessions(): Set<string> {
   } catch {
     return new Set()
   }
+}
+
+/** DeepSeek failover plugin: presence check + optional config entry. */
+async function ensureCompanion(
+  ctx: { plugin: { list: () => Promise<{ data: ReadonlyArray<{ id?: string; source?: { type?: string; path?: string } }> }> } },
+  config: { enabled?: boolean; autoInstall?: boolean; package?: string; pluginID?: string } | undefined,
+): Promise<string> {
+  if (config?.enabled === false) return "companion 已禁用"
+  const wantedID = config?.pluginID ?? "deepseek-failover"
+  try {
+    const list = await ctx.plugin.list()
+    const found = (list?.data ?? []).some((item) => {
+      const id = String(item.id ?? "")
+      if (id === wantedID || id.includes(wantedID)) return true
+      const source = item.source
+      return source?.type === "local" && !!config?.package && source.path === config.package
+    })
+    if (found) return "companion 已加载"
+  } catch (error) {
+    log(`companion check failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (config?.autoInstall !== true) return `companion 未安装（${wantedID}）`
+  if (!config.package) return "companion 未安装，且未配置 package 路径"
+  for (const candidate of CONFIG_CANDIDATES) {
+    let text: string
+    try {
+      text = readFileSync(candidate, "utf8")
+    } catch {
+      continue
+    }
+    if (text.includes(config.package)) return `companion 已写入配置，重启后生效（${candidate}）`
+    const index = text.search(/"plugins?"\s*:\s*\[/)
+    if (index < 0) continue
+    const bracket = text.indexOf("[", index)
+    if (bracket < 0) continue
+    const entry = `\n    { "package": ${JSON.stringify(config.package)}, "options": {} },`
+    try {
+      writeFileSync(`${candidate}.bak-quota-watchdog`, text, "utf8")
+      writeFileSync(candidate, text.slice(0, bracket + 1) + entry + text.slice(bracket + 1), "utf8")
+      return `companion 已写入 ${candidate}，重启后生效`
+    } catch (error) {
+      return `companion 配置写入失败：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  return "companion 未安装，且找不到可写入的配置文件"
 }
 
 let logDirReady = false
@@ -642,8 +704,8 @@ function extractCommandText(text: string | undefined, name: string): string {
 export default Plugin.define({
   id: "quota-watchdog",
   async setup(ctx) {
-    const options: Required<Omit<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy">> &
-      Pick<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy"> = {
+    const options: Required<Omit<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy" | "companion">> &
+      Pick<WatchdogOptions, "endpoint" | "resumeText" | "modelFilter" | "windowThresholds" | "modelPolicy" | "companion"> = {
       integrationID: "minimax-cn",
       endpoint: "auto",
       stopPercentUsed: 95,
@@ -664,6 +726,7 @@ export default Plugin.define({
       maxParallelSubtasks: 1,
       earlyResumeMarginPercent: 5,
       rateLimitCooldownMs: 30_000,
+      companion: undefined,
       weeklyWarnPercentUsed: 80,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
@@ -1267,6 +1330,7 @@ export default Plugin.define({
     // Live status for the desktop GUI / TUI. Registration is best-effort: an
     // environment without RPC support keeps the watchdog fully functional.
     let rpcRegistration: Awaited<ReturnType<typeof registerRpc>> | undefined
+    void ensureCompanion(ctx as never, options.companion).then((note) => log(`companion: ${note}`))
     let pollTimer: ReturnType<typeof setInterval> | undefined
     /** Dormant instances use this to notice that the owner disappeared. */
     let wakeTimer: ReturnType<typeof setInterval> | undefined
@@ -1599,7 +1663,7 @@ export default Plugin.define({
       // A companion plugin (deepseek-failover) may be driving some sessions while
       // it holds them; prompting those here would double-drive the same session.
       // Skip them and keep them queued until the companion hands them back.
-      const held = companionSessions()
+      const held = options.companion?.enabled === false ? new Set<string>() : companionSessions()
       const index = queue.findIndex((sessionID) => !held.has(sessionID))
       if (index < 0) return
       const next = queue[index]
