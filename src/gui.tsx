@@ -48,6 +48,32 @@ function barColor(percentRemaining: number | null, stopPercentUsed: number): str
   return "#22c55e"
 }
 
+/**
+ * The headline number must mean the same thing everywhere (composer pill,
+ * session menu, side panel): the tightest window that can actually pause the
+ * watchdog. Windows whose threshold is 0 are "spend it all" budgets, so they
+ * must never drag the headline down - otherwise the pill would scream "19%
+ * left" while the actionable window still has 100%.
+ */
+function headlineWindow(windows: WatchdogStatus["windows"]): WatchdogStatus["windows"][number] | undefined {
+  const capped = windows.filter((row) => (row.thresholdUsed ?? 0) > 0 && typeof row.percentRemaining === "number")
+  if (capped.length === 0) return undefined
+  return capped.reduce((worst, row) => ((row.percentRemaining ?? 0) < (worst.percentRemaining ?? 0) ? row : worst))
+}
+
+/** Remaining percent of the tightest pausable window (null when uncapped). */
+function headlinePercent(status: WatchdogStatus | undefined): number | null {
+  const head = headlineWindow(status?.windows ?? [])
+  return head?.percentRemaining ?? null
+}
+
+/** One line that names the window the headline number belongs to. */
+function headlineLabel(status: WatchdogStatus | undefined): string {
+  const head = headlineWindow(status?.windows ?? [])
+  if (!head) return "额度不限（窗口不设上限）"
+  return `${WINDOW_LABELS[head.window] ?? head.window} 剩余 ${head.percentRemaining}%`
+}
+
 function formatTime(epochMs: number | null): string {
   if (epochMs === null) return "未知"
   return new Date(epochMs).toLocaleString("zh-CN", { hour12: false })
@@ -448,7 +474,7 @@ export default Plugin.define({
             ? "尚未获取额度"
             : current.mode === "paused"
               ? "已暂停任务"
-              : `剩余 ${current.worstPercentRemaining}%${pending > 0 ? ` · ${pending} 个待执行` : ""}`,
+              : `${headlineLabel(current)}${pending > 0 ? ` · ${pending} 个待执行` : ""}`,
         run: openPanel,
       }
     })
@@ -503,6 +529,10 @@ export default Plugin.define({
             </span>
           </div>
 
+          <div style={{ "font-size": "12px", opacity: 0.85, "margin-top": "8px" }}>
+            {status() ? `最紧张的可暂停窗口：${headlineLabel(status()!)}` : ""}
+          </div>
+
           {status() && status()!.windows.length > 0 ? (
             <div>
               {status()!.windows.map((row) => {
@@ -531,7 +561,7 @@ export default Plugin.define({
                     <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "3px" }}>
                       {row.model} ·{" "}
                       {threshold() > 0 ? `停止阈值 已用 ≥ ${threshold()}%` : "不暂停（额度可用光）"} · 重置{" "}
-                      {formatTime(row.resetsAt)}
+                      {formatReset(row.resetsAt)}
                     </div>
                   </div>
                 )
@@ -551,7 +581,7 @@ export default Plugin.define({
               {status()!.weeklyWarning ? (
                 <div style={{ "font-size": "11px", color: "#f59e0b", "margin-top": "6px", "line-height": "1.45" }}>
                   ⚠ 每周额度已用 {status()!.weeklyWarning!.usedPercent}%（预警线 {status()!.weeklyWarning!.thresholdUsed}%），暂不暂停；
-                  {formatTime(status()!.weeklyWarning!.resetsAt)} 刷新。
+                  {formatReset(status()!.weeklyWarning!.resetsAt)} 刷新。
                 </div>
               ) : null}
               {status()!.modelBlocks.length > 0 ? (
@@ -560,7 +590,7 @@ export default Plugin.define({
                     <div>
                       🚫 {block.label} 已达{WINDOW_LABELS[block.window] ?? block.window}预算上限（已用 {block.usedPercent}% / 上限
                       {block.thresholdUsed}%），该模型请求已拦截，其它模型不受影响。
-                      {block.resetsAt ? `${formatTime(block.resetsAt)} 刷新。` : ""}
+                      {block.resetsAt ? `${formatReset(block.resetsAt)} 刷新。` : ""}
                     </div>
                   ))}
                 </div>
@@ -771,10 +801,19 @@ export default Plugin.define({
       show: (input) => {
         const current = status()
         if (!current || current.mode === "disabled" || current.worstPercentRemaining === null) return undefined
-        const remaining = current.worstPercentRemaining
+        // Same headline as the side panel: the tightest window that can
+        // actually pause the watchdog. Uncapped windows (threshold 0) are
+        // "spend it all" budgets and must not drag the number down.
+        const head = headlineWindow(current.windows)
+        const remaining = head?.percentRemaining ?? null
+        const amount = head ? `剩余 ${remaining}%` : "额度不限"
         const stale = heartbeatStopped(current, now())
         const tone: ComposerPillTone =
-          stale || current.mode === "paused" || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success"
+          stale || current.mode === "paused" || (remaining !== null && remaining <= 10)
+            ? "danger"
+            : remaining !== null && remaining <= 35
+              ? "warning"
+              : "success"
         const paused = current.mode === "paused"
         const marker = current.pausedMarker || "⛔"
         const rateLimited = Boolean(current.rateLimit && current.rateLimit.cooldownUntil > now())
@@ -855,10 +894,15 @@ export default Plugin.define({
                 }，${formatTime(current.rateLimit!.cooldownUntil)} 后重试失败步骤。`
               : paused
                 ? `MiniMax 额度不足，插件已中止任务（${current.stoppedSessions} 个会话）——请勿手动输入新内容，窗口刷新后会自动继续。点击查看额度详情`
-                : "MiniMax 额度（quota-watchdog）——点击查看额度详情"
+                : `MiniMax 额度（quota-watchdog）——${headlineLabel(current)}。点击查看额度详情`
         return {
-          label: paused ? `⚡ 剩余 ${remaining}% ${marker}${suffix}` : `⚡ 剩余 ${remaining}%${suffix}`,
-          tone: stale || modelBlocked || rateLimited || paused || remaining <= 10 ? "danger" : remaining <= 35 ? "warning" : "success",
+          label: paused ? `⚡ ${amount} ${marker}${suffix}` : `⚡ ${amount}${suffix}`,
+          tone:
+            stale || modelBlocked || rateLimited || paused || (remaining !== null && remaining <= 10)
+              ? "danger"
+              : remaining !== null && remaining <= 35
+                ? "warning"
+                : "success",
           title,
           rows,
           run: () => openPanelFor(input.session),
