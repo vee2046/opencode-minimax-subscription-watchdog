@@ -31,6 +31,8 @@ import { WatchdogRpc, type WatchdogStatus, type QueueSnapshot, type QueueTask } 
 import { createQueue } from "./queue"
 
 export interface WatchdogOptions {
+  /** Model used for queued tasks dispatched while a companion drives the sessions off-peak. */
+  handoverTargetModel?: string
   /** Integration/credential ID in OpenCode that holds the MiniMax API key. Default "minimax-cn". */
   integrationID?: string
   /** "cn" | "international" | "auto" (from integrationID). Default "auto". */
@@ -182,6 +184,7 @@ interface WatchdogState {
   lastWorstPercentRemaining?: number
   /** sessionID -> epoch ms of the last model dispatch, persisted so a plugin re-init keeps it. */
   lastDispatch?: [string, number][]
+  queueHandover?: { sessionID: string; originalModel: { providerID: string; id: string } | null; at: number }[]
   /**
    * Which plugin instance owns the watchdog. OpenCode reloads plugins without
    * disposing the previous instance, so several copies can end up polling and
@@ -305,23 +308,44 @@ const CONFIG_CANDIDATES = [
  * companion is gone, so its sessions are ours again — that keeps a crashed
  * companion from parking sessions forever.
  */
-function companionSessions(): Set<string> {
+function readHandoverFile(): {
+  active: boolean
+  sessions: Set<string>
+  targetModel?: { providerID: string; id: string }
+} {
   try {
     const raw = readFileSync(HANDOVER_FILE, "utf8")
     const parsed = JSON.parse(raw) as {
       active?: boolean
       expiresAt?: number
       sessions?: Array<{ sessionID?: string }>
+      targetModel?: { providerID?: string; id?: string }
     }
-    if (!parsed || parsed.active !== true) return new Set()
-    if (typeof parsed.expiresAt !== "number" || parsed.expiresAt <= Date.now()) return new Set()
+    if (!parsed || parsed.active !== true) return { active: false, sessions: new Set() }
+    if (typeof parsed.expiresAt !== "number" || parsed.expiresAt <= Date.now()) return { active: false, sessions: new Set() }
     const ids = (parsed.sessions ?? [])
       .map((entry) => entry?.sessionID)
       .filter((id): id is string => typeof id === "string" && id.length > 0)
-    return new Set(ids)
+    const target = parsed.targetModel
+    const targetModel =
+      target && typeof target.providerID === "string" && typeof target.id === "string"
+        ? { providerID: target.providerID, id: target.id }
+        : undefined
+    return { active: true, sessions: new Set(ids), targetModel }
   } catch {
-    return new Set()
+    return { active: false, sessions: new Set() }
   }
+}
+
+function parseModelString(value?: string): { providerID: string; id: string } | undefined {
+  if (!value) return undefined
+  const index = value.indexOf("/")
+  if (index <= 0 || index === value.length - 1) return undefined
+  return { providerID: value.slice(0, index), id: value.slice(index + 1) }
+}
+
+function companionSessions(): Set<string> {
+  return readHandoverFile().sessions
 }
 
 /** DeepSeek failover plugin: presence check + optional config entry. */
@@ -728,6 +752,7 @@ export default Plugin.define({
       earlyResumeMarginPercent: 5,
       rateLimitCooldownMs: 30_000,
       companion: undefined,
+    handoverTargetModel: "deepseek/deepseek-flash",
       weeklyWarnPercentUsed: 80,
       resumeText: undefined,
       ...((ctx.options ?? {}) as WatchdogOptions),
@@ -1013,6 +1038,32 @@ export default Plugin.define({
      * Snapshot for companion plugins. Written on every state change, atomically,
      * so a reader never sees a half-written file.
      */
+    // A queued task may target a session that was not stopped by the quota
+    // pause. While a companion drives the sessions off-peak, switch it over (and
+    // remember the original model so the companion can restore it on drain).
+    async function ensureHandoverModel(sessionID: string): Promise<void> {
+      const handover = readHandoverFile()
+      if (!handover.active) return
+      const target = handover.targetModel ?? parseModelString(options.handoverTargetModel)
+      if (!target) return
+      try {
+        const info = (await ctx.session.get({ sessionID } as never)) as { model?: { providerID?: string; id?: string } } | undefined
+        const current = info?.model
+        if (!current?.providerID || !current?.id) return
+        if (current.providerID === target.providerID && current.id === target.id) return
+        const list = state.queueHandover ?? []
+        if (!list.some((entry) => entry.sessionID === sessionID)) {
+          list.push({ sessionID, originalModel: { providerID: current.providerID, id: current.id }, at: Date.now() })
+          state.queueHandover = list
+        }
+        await ctx.session.switchModel({ sessionID, model: { providerID: target.providerID, id: target.id } } as never)
+        log(`queue handover ${sessionID}: ${current.providerID}/${current.id} -> ${target.providerID}/${target.id}`)
+        await persist()
+      } catch (error) {
+        log(`queue handover switch failed for ${sessionID}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
     function writeStatusSnapshot(): void {
       try {
         mkdirSync(DATA_DIR, { recursive: true })
@@ -1023,6 +1074,10 @@ export default Plugin.define({
           worstPercentRemaining: state.lastWorstPercentRemaining ?? null,
           stoppedSessionIDs: (state.stoppedSessions ?? []).map((entry) => entry.sessionID),
           resumeQueue: state.resumeQueue ?? [],
+          queueSessions: (state.queueHandover ?? []).map((entry) => ({
+            sessionID: entry.sessionID,
+            originalModel: entry.originalModel,
+          })),
           heartbeatAt: state.ownerBeatAt ?? Date.now(),
           updatedAt: Date.now(),
         }
@@ -1035,9 +1090,37 @@ export default Plugin.define({
       }
     }
 
+    // If the companion vanished without draining (crash, switch off, lease
+    // expired) the queue sessions it was supposed to drive would be stranded on
+    // DeepSeek. Switch them back to the model they came from.
+    async function restoreQueueHandover(): Promise<void> {
+      const list = state.queueHandover ?? []
+      if (list.length === 0 || readHandoverFile().active) return
+      const target = parseModelString(options.handoverTargetModel)
+      for (const entry of list) {
+        const original = entry.originalModel
+        if (!original) continue
+        try {
+          const info = (await ctx.session.get({ sessionID: entry.sessionID } as never)) as { model?: { providerID?: string; id?: string } } | undefined
+          const current = info?.model
+          if (!current?.providerID || !current?.id) continue
+          if (target && (current.providerID !== target.providerID || current.id !== target.id)) continue
+          await ctx.session.switchModel({
+            sessionID: entry.sessionID,
+            model: { providerID: original.providerID, id: original.id },
+          } as never)
+          log(`queue handover restore ${entry.sessionID}: ${current.providerID}/${current.id} -> ${original.providerID}/${original.id}`)
+        } catch (error) {
+          log(`queue handover restore failed for ${entry.sessionID}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      state.queueHandover = []
+    }
+
     async function persist(): Promise<void> {
       // The dispatch map is persisted as well: a plugin re-init wipes memory and
       // the pause logic needs to know which sessions were live.
+      await restoreQueueHandover()
       state.lastDispatch = [...lastDispatch.entries()]
       await ctx.storage.set(STORAGE_KEY, JSON.parse(JSON.stringify(state)))
       stateCache = undefined
@@ -1441,6 +1524,7 @@ export default Plugin.define({
           }
         },
         prompt: async (sessionID, text) => {
+          await ensureHandoverModel(sessionID)
           await ctx.session.prompt({ sessionID, text })
         },
         interrupt: async (sessionID) => {
@@ -1458,10 +1542,11 @@ export default Plugin.define({
             return undefined
           }
         },
-        getMode: () => state.mode,
+        getMode: () => (state.mode === "paused" && readHandoverFile().active ? "ok" : state.mode),
         // While the watchdog is resuming quota-stopped sessions, queued tasks
         // wait: the resumed sessions come first.
         isResuming: () => (state.resumeQueue?.length ?? 0) > 0 || Boolean(state.resumeActive),
+        isHandover: () => readHandoverFile().active,
         onChange: () => announceQueue(),
         log: (message) => log(message),
       },

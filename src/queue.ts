@@ -52,6 +52,8 @@ export interface QueueDeps {
   getMode(): "ok" | "paused" | "disabled"
   /** True while the watchdog is resuming quota-stopped sessions (they come first). */
   isResuming(): boolean
+  /** True while a companion plugin (deepseek-failover) is driving the sessions on off-peak DeepSeek. */
+  isHandover?(): boolean
   /** Called whenever the queue changed and the UI should refresh. */
   onChange(): void
   log(message: string): void
@@ -448,7 +450,7 @@ export function createQueue(deps: QueueDeps, options: QueueOptions = {}) {
 
       if (deps.getMode() !== "ok") return
       if (deps.isResuming()) return
-      if (!autoExecute && !nextTaskID && !idle) return
+      if (!autoExecute && !nextTaskID && !idle && !deps.isHandover?.()) return
 
       await refreshBusySessions()
       const next = pickNext()
