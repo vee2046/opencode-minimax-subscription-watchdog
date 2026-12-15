@@ -276,6 +276,13 @@ export default Plugin.define({
       return projectSessions()[0]?.id ?? NEW_SESSION
     })
 
+    function projectLabel(project: TaskProject): string {
+      const name = project.name?.trim()
+      if (name) return name
+      const parts = project.canonical.split(/[\\/]+/).filter(Boolean)
+      return parts[parts.length - 1] ?? project.canonical
+    }
+
     function sessionLabel(session: TaskSession): string {
       const title = session.title?.trim()
       return title ? title : session.id
@@ -659,10 +666,10 @@ export default Plugin.define({
     ctx.add(Panel, {
       id: "quota",
       region: "side",
-      width: "narrow",
+      width: 460,
       list: (input) => (input.open.includes("quota") ? [quotaTab] : []),
       render: () => (
-        <div style={{ padding: "12px", "font-size": "13px" }}>
+        <div style={{ padding: "12px", "font-size": "13px", height: "100%", "overflow-y": "auto", "box-sizing": "border-box" }}>
           {/* ---------------------------------------------------------- quota */}
           <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
             <strong>MiniMax 额度</strong>
@@ -947,7 +954,7 @@ export default Plugin.define({
                 >
                   {projectList().length === 0 ? <option value="">（无项目）</option> : null}
                   {projectList().map((project) => (
-                    <option value={project.id}>{project.name ?? project.canonical}</option>
+                    <option value={project.id} title={project.canonical}>{projectLabel(project)}</option>
                   ))}
                 </select>
                 <select
