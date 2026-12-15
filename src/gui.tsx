@@ -160,6 +160,8 @@ export default Plugin.define({
       id: string
       canonical: string
       name?: string
+      /** Same ordering keys the desktop sidebar uses: the most recently active project first. */
+      time?: { created?: number; updated?: number; active?: number; archived?: number }
     }
 
     interface TaskSession {
@@ -204,9 +206,15 @@ export default Plugin.define({
 
     const projectList = createMemo<TaskProject[]>(() => {
       try {
-        return [...(taskData()?.project.list() ?? [])].sort((a, b) =>
-          (a.name ?? a.canonical).localeCompare(b.name ?? b.canonical),
-        )
+        const recency = (project: TaskProject) =>
+          project.time?.active ?? project.time?.updated ?? project.time?.created ?? 0
+        return (taskData()?.project.list() ?? [])
+          .filter((project) => !project.time?.archived)
+          .sort(
+            (a, b) =>
+              recency(b) - recency(a) ||
+              (a.name ?? a.canonical).localeCompare(b.name ?? b.canonical),
+          )
       } catch {
         return []
       }
@@ -239,18 +247,33 @@ export default Plugin.define({
 
     const projectSessions = createMemo<TaskSession[]>(() => {
       const projectID = selectedProjectID()
-      return allSessions()
+      const currentID = ctx.sessions.current()?.id
+      const sessions = allSessions()
         .filter((item) => item.projectID === projectID && !item.time?.archived)
         .sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0))
-        .slice(0, 100)
+      // The current session must always be selectable (and is the default), even
+      // when it falls outside the recency window or was archived.
+      const current = currentID ? sessions.find((item) => item.id === currentID) : undefined
+      if (current) return [current, ...sessions.filter((item) => item.id !== currentID)].slice(0, 100)
+      const currentInfo =
+        currentID && !sessions.some((item) => item.id === currentID)
+          ? allSessions().find((item) => item.id === currentID && item.projectID === projectID)
+          : undefined
+      return (currentInfo ? [currentInfo, ...sessions] : sessions).slice(0, 100)
     })
 
     const selectedSessionID = createMemo<string>(() => {
       const explicit = taskSessionID()
       if (explicit) return explicit
-      const currentID = ctx.sessions.current()?.id
-      if (currentID && projectSessions().some((item) => item.id === currentID)) return currentID
-      return NEW_SESSION
+      const current = ctx.sessions.current()
+      const currentID = current?.id
+      if (currentID) {
+        const currentProjectID =
+          current?.project?.id ?? allSessions().find((item) => item.id === currentID)?.projectID
+        const projectID = selectedProjectID()
+        if (!projectID || !currentProjectID || projectID === currentProjectID) return currentID
+      }
+      return projectSessions()[0]?.id ?? NEW_SESSION
     })
 
     function sessionLabel(session: TaskSession): string {
