@@ -149,6 +149,115 @@ export default Plugin.define({
       return ctx.sessions.current()?.id
     }
 
+    // ---------------------------------------------------------------------
+    // Task target pickers: which project / session a new task belongs to.
+    // Defaults to the session that owns the panel; "new" creates a session
+    // in the selected project on demand.
+    // ---------------------------------------------------------------------
+    const NEW_SESSION = "__new__"
+
+    interface TaskProject {
+      id: string
+      canonical: string
+      name?: string
+    }
+
+    interface TaskSession {
+      id: string
+      projectID?: string
+      title?: string
+      time?: { updated?: number; archived?: number }
+    }
+
+    interface TaskData {
+      project: { list(): TaskProject[] }
+      session: {
+        list(): TaskSession[]
+        create(input: {
+          title?: string
+          location?: { directory: string }
+          projectID?: string
+        }): { id: string; request: Promise<unknown> }
+      }
+    }
+
+    const [taskProjectID, setTaskProjectID] = createSignal<string | null>(null)
+    const [taskSessionID, setTaskSessionID] = createSignal<string | null>(null)
+    const [taskBusy, setTaskBusy] = createSignal(false)
+    const [taskError, setTaskError] = createSignal<string | null>(null)
+
+    function taskData(): TaskData | undefined {
+      const servers = (ctx as unknown as {
+        servers?: {
+          list(): readonly string[]
+          get(id: string): { builtin?: boolean; data?: unknown } | undefined
+        }
+      }).servers
+      if (!servers) return undefined
+      const refs = servers
+        .list()
+        .map((id) => servers.get(id))
+        .filter((ref): ref is { builtin?: boolean; data?: unknown } => Boolean(ref))
+      const ref = refs.find((item) => item.builtin) ?? refs[0]
+      return ref?.data as TaskData | undefined
+    }
+
+    const projectList = createMemo<TaskProject[]>(() => {
+      try {
+        return [...(taskData()?.project.list() ?? [])].sort((a, b) =>
+          (a.name ?? a.canonical).localeCompare(b.name ?? b.canonical),
+        )
+      } catch {
+        return []
+      }
+    })
+
+    const allSessions = createMemo<TaskSession[]>(() => {
+      try {
+        return taskData()?.session.list() ?? []
+      } catch {
+        return []
+      }
+    })
+
+    const selectedProjectID = createMemo<string | null>(() => {
+      const explicit = taskProjectID()
+      if (explicit) return explicit
+      const current = ctx.sessions.current()
+      if (current?.project?.id) return current.project.id
+      const currentID = current?.id
+      if (currentID) {
+        const info = allSessions().find((item) => item.id === currentID)
+        if (info?.projectID) return info.projectID
+      }
+      return projectList()[0]?.id ?? null
+    })
+
+    const selectedProject = createMemo<TaskProject | undefined>(() =>
+      projectList().find((item) => item.id === selectedProjectID()),
+    )
+
+    const projectSessions = createMemo<TaskSession[]>(() => {
+      const projectID = selectedProjectID()
+      return allSessions()
+        .filter((item) => item.projectID === projectID && !item.time?.archived)
+        .sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0))
+        .slice(0, 100)
+    })
+
+    const selectedSessionID = createMemo<string>(() => {
+      const explicit = taskSessionID()
+      if (explicit) return explicit
+      const currentID = ctx.sessions.current()?.id
+      if (currentID && projectSessions().some((item) => item.id === currentID)) return currentID
+      return NEW_SESSION
+    })
+
+    function sessionLabel(session: TaskSession): string {
+      const title = session.title?.trim()
+      return title ? title : session.id
+    }
+
     async function refresh(): Promise<void> {
       try {
         const result = (await client.status({})) as WatchdogStatus
@@ -239,44 +348,68 @@ export default Plugin.define({
 
     async function addTask(): Promise<void> {
       const text = draft().trim()
-      const sessionID = currentSessionID()
-      if (!text || !sessionID) return
+      if (!text || taskBusy()) return
+      let sessionID = selectedSessionID()
+      if (sessionID === NEW_SESSION) {
+        const project = selectedProject()
+        const data = taskData()
+        if (!project || !data) {
+          setTaskError("无法读取项目列表，请稍后再试")
+          return
+        }
+        setTaskBusy(true)
+        setTaskError(null)
+        try {
+          const created = data.session.create({
+            title: text.slice(0, 60),
+            location: { directory: project.canonical },
+            projectID: project.id,
+          })
+          const info = (await created.request) as { id?: string } | undefined
+          sessionID = info?.id ?? created.id
+          setTaskProjectID(project.id)
+          setTaskSessionID(sessionID)
+        } catch (error) {
+          setTaskError(`新建会话失败：${error instanceof Error ? error.message : String(error)}`)
+          setTaskBusy(false)
+          return
+        }
+      }
       try {
         applyQueue(await client.queueAdd({ text, sessionID }))
         setDraft("")
-      } catch {
-        // keep the draft
+        setTaskError(null)
+      } catch (error) {
+        setTaskError(`添加任务失败：${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        setTaskBusy(false)
       }
     }
 
     async function removeTask(task: QueueTask): Promise<void> {
-      const sessionID = currentSessionID()
-      if (!sessionID) return
       try {
-        applyQueue(await client.queueRemove({ taskID: task.id, sessionID }))
+        applyQueue(await client.queueRemove({ taskID: task.id, sessionID: task.sessionID }))
       } catch {}
     }
 
     async function saveTask(task: QueueTask): Promise<void> {
-      const sessionID = currentSessionID()
       const text = editText().trim()
-      if (!sessionID || !text) return
+      if (!text) return
       try {
-        applyQueue(await client.queueUpdate({ taskID: task.id, text, sessionID }))
+        applyQueue(await client.queueUpdate({ taskID: task.id, text, sessionID: task.sessionID }))
         setEditing(null)
       } catch {}
     }
 
     async function runTask(task: QueueTask): Promise<void> {
-      const sessionID = currentSessionID()
-      if (!sessionID) return
       try {
-        applyQueue(await client.queueRunNow({ taskID: task.id, sessionID }))
+        applyQueue(await client.queueRunNow({ taskID: task.id, sessionID: task.sessionID }))
       } catch {}
     }
 
     async function runHead(): Promise<void> {
-      const sessionID = currentSessionID()
+      const selected = selectedSessionID()
+      const sessionID = selected === NEW_SESSION ? currentSessionID() : selected
       if (!sessionID) return
       try {
         applyQueue(await client.queueRunNow({ sessionID }))
@@ -307,10 +440,20 @@ export default Plugin.define({
     }
 
     async function clearExecuted(): Promise<void> {
-      const sessionID = currentSessionID()
-      if (!sessionID) return
+      const snapshot = queue()
+      if (!snapshot || taskBusy()) return
+      const ids = [
+        ...new Set(
+          snapshot.tasks.filter((task) => task.state === "executed").map((task) => task.sessionID),
+        ),
+      ]
+      if (ids.length === 0) return
       try {
-        applyQueue(await client.queueClearExecuted({ sessionID }))
+        let latest = snapshot
+        for (const sessionID of ids) {
+          latest = (await client.queueClearExecuted({ sessionID })) as QueueSnapshot
+        }
+        applyQueue(latest)
       } catch {}
     }
 
@@ -745,7 +888,7 @@ export default Plugin.define({
 
             <div style={{ "margin-top": "8px" }}>
               <textarea
-                placeholder="添加到当前会话的待执行任务…"
+                placeholder={selectedSessionID() === NEW_SESSION ? "添加到新建会话的待执行任务…" : "添加到所选会话的待执行任务…"}
                 value={draft()}
                 onInput={(e) => setDraft(e.currentTarget.value)}
                 style={{
@@ -761,8 +904,60 @@ export default Plugin.define({
                 }}
               />
               <div style={{ display: "flex", "gap": "6px", "margin-top": "4px", "align-items": "center" }}>
-                <button style={{ "font-size": "11px", padding: "2px 10px", cursor: "pointer" }} onClick={() => void addTask()}>
-                  添加
+                <select
+                  title="选择项目"
+                  value={selectedProjectID() ?? ""}
+                  onChange={(e) => {
+                    setTaskProjectID(e.currentTarget.value || null)
+                    setTaskSessionID(null)
+                  }}
+                  style={{
+                    flex: "1",
+                    "min-width": "0",
+                    "font-size": "11px",
+                    padding: "2px",
+                    "border-radius": "4px",
+                    border: "1px solid rgba(127,127,127,.4)",
+                    background: "transparent",
+                    color: "inherit",
+                  }}
+                >
+                  {projectList().length === 0 ? <option value="">（无项目）</option> : null}
+                  {projectList().map((project) => (
+                    <option value={project.id}>{project.name ?? project.canonical}</option>
+                  ))}
+                </select>
+                <select
+                  title="选择会话"
+                  value={selectedSessionID()}
+                  onChange={(e) => setTaskSessionID(e.currentTarget.value)}
+                  style={{
+                    flex: "1",
+                    "min-width": "0",
+                    "font-size": "11px",
+                    padding: "2px",
+                    "border-radius": "4px",
+                    border: "1px solid rgba(127,127,127,.4)",
+                    background: "transparent",
+                    color: "inherit",
+                  }}
+                >
+                  <option value={NEW_SESSION}>新建会话</option>
+                  {projectSessions().map((session) => (
+                    <option value={session.id}>{sessionLabel(session)}</option>
+                  ))}
+                </select>
+              </div>
+              {taskError() ? (
+                <div style={{ color: "#ef4444", "font-size": "10px", "margin-top": "4px" }}>{taskError()}</div>
+              ) : null}
+              <div style={{ display: "flex", "gap": "6px", "margin-top": "4px", "align-items": "center" }}>
+                <button
+                  style={{ "font-size": "11px", padding: "2px 10px", cursor: "pointer" }}
+                  disabled={taskBusy()}
+                  onClick={() => void addTask()}
+                >
+                  {taskBusy() ? "创建中…" : "添加"}
                 </button>
                 <button style={{ "font-size": "11px", padding: "2px 10px", cursor: "pointer" }} onClick={() => void runHead()}>
                   ▶ 立即执行队首
@@ -790,10 +985,9 @@ export default Plugin.define({
                     <span title={group.project}>
                       {group.sessionID === currentSessionID() ? "▼ 当前会话" : "▼"} {group.label}
                     </span>
-                    {group.sessionID !== currentSessionID() ? <span style={{ opacity: 0.7 }}>只读</span> : null}
                   </div>
                   {group.tasks.map((task) => (
-                    <TaskRow task={task} mine={group.sessionID === currentSessionID()} />
+                    <TaskRow task={task} mine={true} />
                   ))}
                 </div>
               ))
@@ -804,7 +998,7 @@ export default Plugin.define({
                 style={{ "font-size": "10px", padding: "2px 8px", cursor: "pointer", "margin-top": "8px" }}
                 onClick={() => void clearExecuted()}
               >
-                清除本会话已执行任务
+                清除已执行任务
               </button>
             ) : null}
           </div>
