@@ -25,6 +25,7 @@ import {
   type WindowId,
   evaluateQuota,
   fetchMiniMaxQuota,
+  isThresholdEnabled,
 } from "./minimax"
 import { WatchdogRpc, type WatchdogStatus, type QueueSnapshot, type QueueTask } from "./rpc"
 import { createQueue } from "./queue"
@@ -965,7 +966,11 @@ export default Plugin.define({
         snapshot.pausedWindow ??
         (snapshot.mode === "paused"
           ? (windows.find(
-              (row) => typeof row.usedPercent === "number" && row.usedPercent >= row.thresholdUsed,
+              (row) =>
+                typeof row.usedPercent === "number" &&
+                (row.thresholdUsed > 0
+                  ? row.usedPercent >= row.thresholdUsed
+                  : (row.percentRemaining ?? 1) <= 0),
             )?.window as WindowId | undefined)
           : undefined)
       return {
@@ -1522,7 +1527,9 @@ export default Plugin.define({
             // self-contradictory and hide the real cause.
             "MiniMax 返回额度不足错误（上游已拒绝请求），已自动停止所有任务以避免继续消耗额度"
           : windowState
-            ? `MiniMax ${windowName}额度已用 ${windowState.usedPercent}%（阈值 ${windowState.thresholdUsed}%）`
+            ? windowState.thresholdUsed > 0
+              ? `MiniMax ${windowName}额度已用 ${windowState.usedPercent}%（阈值 ${windowState.thresholdUsed}%）`
+              : `MiniMax ${windowName}额度已用尽（剩余 0%，该窗口未设上限但额度已用光）`
             : typeof used === "number"
               ? `MiniMax 额度已用 ${used}%（阈值 ${options.stopPercentUsed}%）`
               : `MiniMax 额度已达阈值 ${options.stopPercentUsed}%`
@@ -1587,7 +1594,11 @@ export default Plugin.define({
         ? evaluation.windowStates?.find((item) => item.window === pausedWindow)
         : undefined
       if (pausedState) {
-        return pausedState.usedPercent <= pausedState.thresholdUsed - earlyResumeMargin()
+        // A window paused because it ran completely dry (threshold 0, 0% left)
+        // has no configured threshold; treat it as 100% so a restored quota
+        // still clears the usual margin instead of needing a negative one.
+        const limit = isThresholdEnabled(pausedState.thresholdUsed) ? pausedState.thresholdUsed : 100
+        return pausedState.usedPercent <= limit - earlyResumeMargin()
       }
       const used = evaluation.usedPercent
       if (typeof used !== "number") return false
@@ -2139,7 +2150,7 @@ export default Plugin.define({
         `- 阈值: ${options.windows
           .map((window) => {
             const threshold = thresholdFor(window)
-            return `${WINDOW_LABELS[window] ?? window} ${threshold > 0 ? `已用 >= ${threshold}%` : "不暂停（可用光）"}`
+            return `${WINDOW_LABELS[window] ?? window} ${threshold > 0 ? `已用 >= ${threshold}%` : "不设上限（用尽即暂停）"}`
           })
           .join("，")}`,
         `- 轮询: 每 ${Math.round(options.pollMs / 1000)} 秒`,

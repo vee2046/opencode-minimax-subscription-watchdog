@@ -286,8 +286,11 @@ export function evaluateQuota(snapshot: QuotaSnapshot, options: EvaluateOptions)
       percentRemaining,
       usedPercent,
       thresholdUsed,
-      // A threshold of 0 means "uncapped": this window never pauses anything.
-      breached: isThresholdEnabled(thresholdUsed) && usedPercent >= thresholdUsed,
+      // A threshold of 0 means "uncapped" while quota remains, but an empty
+      // window (0% left) is always breached: the plan cannot be used at all,
+      // exactly like a 5h window that ran out.
+      breached:
+        (isThresholdEnabled(thresholdUsed) && usedPercent >= thresholdUsed) || percentRemaining <= 0,
       resetsAt: row.resetsAt,
     }
   })

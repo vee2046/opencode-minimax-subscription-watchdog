@@ -56,7 +56,13 @@ function barColor(percentRemaining: number | null, stopPercentUsed: number): str
  * left" while the actionable window still has 100%.
  */
 function headlineWindow(windows: WatchdogStatus["windows"]): WatchdogStatus["windows"][number] | undefined {
-  const capped = windows.filter((row) => (row.thresholdUsed ?? 0) > 0 && typeof row.percentRemaining === "number")
+  // An uncapped window (threshold 0) still pauses once it is completely empty,
+  // so it joins the headline only at 0% remaining.
+  const capped = windows.filter(
+    (row) =>
+      typeof row.percentRemaining === "number" &&
+      ((row.thresholdUsed ?? 0) > 0 || (row.percentRemaining ?? 1) <= 0),
+  )
   if (capped.length === 0) return undefined
   return capped.reduce((worst, row) => ((row.percentRemaining ?? 0) < (worst.percentRemaining ?? 0) ? row : worst))
 }
@@ -560,7 +566,12 @@ export default Plugin.define({
                     </div>
                     <div style={{ "font-size": "11px", opacity: 0.7, "margin-top": "3px" }}>
                       {row.model} ·{" "}
-                      {threshold() > 0 ? `停止阈值 已用 ≥ ${threshold()}%` : "不暂停（额度可用光）"} · 重置{" "}
+                      {threshold() > 0
+                        ? `停止阈值 已用 ≥ ${threshold()}%`
+                        : (row.percentRemaining ?? 1) <= 0
+                          ? "额度已用尽 · 已暂停"
+                          : "不暂停（用尽时仍会暂停）"}{" "}
+                      · 重置{" "}
                       {formatReset(row.resetsAt)}
                     </div>
                   </div>
@@ -570,10 +581,16 @@ export default Plugin.define({
                 {status()!.mode === "paused" && status()!.nextResetAt !== null
                   ? `预计恢复：${formatTime(status()!.nextResetAt)}${status()!.pausedWindow ? `（${windowLabel(status()!.pausedWindow)}刷新）` : ""}`
                   : (() => {
-                      const capped = status()!.windows.filter((row) => (row.thresholdUsed ?? 0) > 0)
-                      if (capped.length === 0) return "停止阈值：不暂停（可用光）"
+                      const capped = status()!.windows.filter(
+                        (row) => (row.thresholdUsed ?? 0) > 0 || (row.percentRemaining ?? 1) <= 0,
+                      )
+                      if (capped.length === 0) return "停止阈值：不设上限（用尽即暂停）"
                       return `停止阈值：${capped
-                        .map((row) => `${WINDOW_LABELS[row.window] ?? row.window} 已用 ≥ ${row.thresholdUsed}%`)
+                        .map((row) =>
+                          row.thresholdUsed > 0
+                            ? `${WINDOW_LABELS[row.window] ?? row.window} 已用 ≥ ${row.thresholdUsed}%`
+                            : `${WINDOW_LABELS[row.window] ?? row.window} 用尽即暂停`,
+                        )
                         .join("、")}`
                     })()}
                 {status()!.stoppedSessions > 0 ? ` · 已停止 ${status()!.stoppedSessions} 个会话` : ""}
